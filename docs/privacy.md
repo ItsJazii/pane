@@ -82,9 +82,9 @@ the entire list. Concretely:
 - Nothing else: no machine ids, no usernames, no usage data — your
   quotas, spend, and provider data never leave your PC, same as always.
 
-The counting code is public in the site repo, and the request itself is
-identical either way — the only thing that changed is who serves the
-manifest first.
+The site's code is not published; the list above is everything it
+counts. The request itself is identical either way — the only thing that
+changed is who serves the manifest first.
 
 ## What stays on your PC
 
