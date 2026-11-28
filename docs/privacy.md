@@ -82,9 +82,11 @@ the entire list. Concretely:
 - Nothing else: no machine ids, no usernames, no usage data — your
   quotas, spend, and provider data never leave your PC, same as always.
 
-The counting code is public in the site repo, and the request itself is
-identical either way — the only thing that changed is who serves the
-manifest first.
+The site's code is not published, so this repository lets you check
+exactly what the app sends (an anonymous GET carrying the version) but
+not what the server keeps — for that you have this description. The
+request itself is identical either way — the only thing that changed is
+who serves the manifest first.
 
 ## What stays on your PC
 
@@ -140,8 +142,8 @@ Details: [local-http-api.md](local-http-api.md).
 
 ## Verifying all of this
 
-Pane is MIT-licensed and this repository is the entire codebase. Search
-it: there is no analytics SDK import, and every `http` call site lives
+Pane is MIT-licensed and this repository is the entire codebase of the
+app. Search it: there is no analytics SDK import, and every `http` call site lives
 in a provider module ([`src-tauri/src/providers/`](../src-tauri/src/providers/)),
 the pricing engine ([`src-tauri/src/pricing.rs`](../src-tauri/src/pricing.rs)),
 the updater registration ([`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs)),
