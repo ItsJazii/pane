@@ -33,6 +33,15 @@ GET http://127.0.0.1:6736/v1/usage/:id      # one provider (e.g. /claude, /onene
 
 Wire format (compatible with the macOS OpenUsage API):
 
+Cursor and Grok are one card since Cursor became Grok Build, and its
+`providerId` is `grok`. The list endpoint has no `cursor` entry anymore.
+`/v1/usage/cursor` still answers, but with that same `grok` entry: the
+URL keeps working, the payload is the new one. A script that matches
+`providerId == "cursor"` or the old row labels needs updating — the
+included pool is `First-party Models` (was `Cursor Models`), the Grok
+pool row is `Weekly` (was `Usage`), and `Grok Build` is a `text` line
+("9% of the pool"), because it is a share of `Weekly`, not a quota.
+
 For Claude, `plan` is `"ultra"` for Ultra (formerly Max 20x) as of Pane
 0.5.6. Max (formerly Max 5x) still reports `"max"`, as does a 20x account
 whose rate-limit tier is missing or unrecognized, so `"max"` alone does not

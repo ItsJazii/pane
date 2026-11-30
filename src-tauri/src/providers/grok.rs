@@ -249,9 +249,14 @@ async fn fetch() -> Result<Snapshot, String> {
     let mut metrics = Vec::new();
     if let Some(used) = credit_usage_percent(&billing) {
         let (resets_at, period_ms) = current_period_window(&billing);
-        metrics.push(Metric::progress("Usage", used, None).with_reset(resets_at, period_ms));
+        metrics.push(
+            Metric::progress(pool_label(&billing), used, None).with_reset(resets_at, period_ms),
+        );
+        metrics.extend(grok_build_metric(&billing));
+    } else {
+        // Unknown shape: fall back to anything that looks like a meter.
+        collect_billing_metrics(&billing, "", &mut metrics);
     }
-    collect_billing_metrics(&billing, "", &mut metrics);
     if metrics.is_empty() {
         // Log field names (never values) so unknown shapes are debuggable.
         if let Some(map) = billing.as_object() {
@@ -272,8 +277,17 @@ async fn fetch() -> Result<Snapshot, String> {
         .unwrap_or(0.0);
     metrics.push(Metric::text(
         "Extra usage",
-        if cap > 0.0 { format!("{cap:.0} cap") } else { "Disabled".to_string() },
+        if cap > 0.0 { format!("{} cap", cents_as_dollars(cap)) } else { "Disabled".to_string() },
     ));
+    // Prepaid credit (top-ups) left on the account, in the same cents.
+    if let Some(left) = billing
+        .pointer("/config/prepaidBalance/val")
+        .and_then(Value::as_f64)
+        .filter(|c| *c > 0.0)
+    {
+        metrics.push(Metric::text("Credits", cents_as_dollars(left)));
+    }
+    metrics.extend(product_split_metric(&billing));
     match resets_result {
         Ok(credits) => metrics.extend(credits),
         Err(err) => eprintln!("[pane] grok reset credits: {}", err.category()),
@@ -360,6 +374,91 @@ fn current_period_window(billing: &Value) -> (Option<i64>, Option<i64>) {
         _ => None,
     };
     (end, period_ms)
+}
+
+/// xAI reports money in cents (`onDemandCap.val: 2500` is a $25 cap —
+/// upstream OpenUsage #1657). Whole dollars drop the decimals.
+fn cents_as_dollars(cents: f64) -> String {
+    let dollars = cents / 100.0;
+    if (dollars - dollars.round()).abs() < 0.005 {
+        format!("${dollars:.0}")
+    } else {
+        format!("${dollars:.2}")
+    }
+}
+
+/// The subscription pool's row is named for its window — "Weekly" on
+/// The X Subscription and SuperGrok, like the other cards' weekly bars.
+/// An unknown period type keeps the plain "Usage".
+fn pool_label(billing: &Value) -> &'static str {
+    match billing.pointer("/config/currentPeriod/type").and_then(Value::as_str) {
+        Some("USAGE_PERIOD_TYPE_WEEKLY") => "Weekly",
+        Some("USAGE_PERIOD_TYPE_MONTHLY") => "Monthly",
+        _ => "Usage",
+    }
+}
+
+/// Product code of the coding product (desktop app, TUI, cloud agents)
+/// in `config.productUsage`.
+const BUILD_PRODUCT: &str = "GrokBuild";
+
+/// The pool is shared by every product on the subscription;
+/// `config.productUsage` splits the used percent by product. Coding is
+/// what this card is watched for, so **Grok Build** gets its own bar —
+/// its share of the pool — whenever the account lists the product (0%
+/// when nothing is used; proto3 omits zeros). It is a share row, not a
+/// quota: Chat can empty the pool while Build's share stays small, so
+/// "left", pacing and alerts stay on the pool bar alone.
+fn grok_build_metric(billing: &Value) -> Option<Metric> {
+    let build = billing
+        .pointer("/config/productUsage")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("product").and_then(Value::as_str) == Some(BUILD_PRODUCT))?;
+    let used = build.get("usagePercent").and_then(Value::as_f64).unwrap_or(0.0);
+    Some(Metric::share("Grok Build", used))
+}
+
+/// The rest of the split is one text row behind Show more — "Grok Chat
+/// 3% · Grok Bot <1%" — listing the other products that used some of the
+/// pool. No row while none did.
+fn product_split_metric(billing: &Value) -> Option<Metric> {
+    let products = billing.pointer("/config/productUsage")?.as_array()?;
+    let parts: Vec<String> = products
+        .iter()
+        .filter_map(|p| {
+            let code = p.get("product").and_then(Value::as_str)?;
+            if code == BUILD_PRODUCT {
+                return None;
+            }
+            let label = product_label(code)?;
+            let used = p.get("usagePercent").and_then(Value::as_f64).filter(|u| *u > 0.0)?;
+            let shown = if used < 1.0 {
+                "<1%".to_string()
+            } else {
+                format!("{:.0}%", used.min(100.0))
+            };
+            Some(format!("{label} {shown}"))
+        })
+        .take(4)
+        .collect();
+    (!parts.is_empty()).then(|| Metric::text("Used by", parts.join(" · ")))
+}
+
+/// `GrokBuild` → "Grok Build". Only plain CamelCase ASCII product codes
+/// become labels; anything else is skipped rather than shown raw.
+fn product_label(code: &str) -> Option<String> {
+    if code.is_empty() || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut label = String::with_capacity(code.len() + 4);
+    for (i, c) in code.chars().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            label.push(' ');
+        }
+        label.push(c);
+    }
+    Some(label)
 }
 
 /// Undocumented endpoint — collect anything that looks like a usage percent
@@ -674,6 +773,63 @@ mod tests {
         let (resets_at, period_ms) = current_period_window(&rollover_billing());
         assert!(resets_at.is_some());
         assert_eq!(period_ms, Some(7 * 24 * 3_600_000));
+    }
+
+    #[test]
+    fn grok_build_gets_its_own_bar_and_the_rest_one_text_row() {
+        let mut billing = rollover_billing();
+        billing["config"]["productUsage"] = serde_json::json!([
+            { "product": "GrokBuild", "usagePercent": 9.4 },
+            { "product": "GrokChat", "usagePercent": 3.0 },
+            { "product": "GrokImagine" },
+            { "product": "GrokBot", "usagePercent": 0.3 },
+            { "product": "not a code!", "usagePercent": 5.0 },
+        ]);
+        let bar = grok_build_metric(&billing).expect("bar");
+        // A share of the pool, not a second quota: no window of its own,
+        // and a kind that alerts, pacing and the tray never read.
+        assert_eq!((bar.label.as_str(), bar.kind.as_str()), ("Grok Build", "share"));
+        assert_eq!(bar.used_percent, Some(9.4));
+        assert_eq!(bar.value.as_deref(), Some("9% of the pool"));
+        assert_eq!((bar.resets_at, bar.period_ms), (None, None));
+
+        let row = product_split_metric(&billing).expect("row");
+        assert_eq!((row.label.as_str(), row.kind.as_str()), ("Used by", "text"));
+        assert_eq!(row.value.as_deref(), Some("Grok Chat 3% · Grok Bot <1%"));
+    }
+
+    #[test]
+    fn an_unused_pool_keeps_the_build_bar_at_zero_and_no_split_row() {
+        let mut billing = rollover_billing();
+        // The account does not list products at all: no bar, no row.
+        assert!(grok_build_metric(&billing).is_none());
+        assert!(product_split_metric(&billing).is_none());
+        billing["config"]["productUsage"] =
+            serde_json::json!([{ "product": "GrokBuild" }, { "product": "GrokChat" }]);
+        assert_eq!(grok_build_metric(&billing).unwrap().used_percent, Some(0.0));
+        assert!(product_split_metric(&billing).is_none());
+        // Only Build used the pool: its bar says so, the row stays away.
+        billing["config"]["productUsage"][0]["usagePercent"] = Value::from(4.0);
+        assert!(product_split_metric(&billing).is_none());
+    }
+
+    #[test]
+    fn money_arrives_in_cents() {
+        assert_eq!(cents_as_dollars(2500.0), "$25");
+        assert_eq!(cents_as_dollars(2550.0), "$25.50");
+        assert_eq!(cents_as_dollars(5.0), "$0.05");
+        assert_eq!(cents_as_dollars(581_149.0), "$5811.49");
+    }
+
+    #[test]
+    fn the_pool_row_is_named_for_its_window() {
+        let mut billing = rollover_billing();
+        assert_eq!(pool_label(&billing), "Weekly");
+        billing["config"]["currentPeriod"]["type"] = Value::from("USAGE_PERIOD_TYPE_MONTHLY");
+        assert_eq!(pool_label(&billing), "Monthly");
+        billing["config"]["currentPeriod"]["type"] = Value::from("USAGE_PERIOD_TYPE_SOMETHING_NEW");
+        assert_eq!(pool_label(&billing), "Usage");
+        assert_eq!(pool_label(&serde_json::json!({ "config": {} })), "Usage");
     }
 
     #[test]

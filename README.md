@@ -11,9 +11,9 @@ asking: *How much of my Claude session is left? When does my Codex weekly
 reset? What did today actually cost me?*
 
 Pane is the [OpenUsage](https://www.openusage.ai/) port for Windows: a free
-AI plan tracker for Claude, Codex, Cursor, Copilot, Kimi, Grok, and 19 more.
+AI plan tracker for Claude, Codex, Grok Build (formerly Cursor), Copilot, Kimi, and 19 more.
 
-**[trypane.xyz](https://trypane.xyz)** · [Guides](https://trypane.xyz/guides) · [Install](#install) · [How it works](#how-it-works) · [Providers](#providers-25-and-counting) · [Features](#features) · [Privacy](#privacy--security) · [Credits](#credits)
+**[trypane.xyz](https://trypane.xyz)** · [Guides](https://trypane.xyz/guides) · [Install](#install) · [How it works](#how-it-works) · [Providers](#providers-24-and-counting) · [Features](#features) · [Privacy](#privacy--security) · [Credits](#credits)
 
 <img src="docs/promo.png" width="760" alt="Pane — track all your AI subscription limits in one tray app: Total Spend donut with per-provider slices, usage cards with pace bars" />
 
@@ -24,7 +24,7 @@ AI plan tracker for Claude, Codex, Cursor, Copilot, Kimi, Grok, and 19 more.
 ## Why Pane
 
 If you use AI coding tools seriously, you're juggling half a dozen separate
-subscriptions — Claude Max, ChatGPT/Codex, Copilot, Cursor, and whatever
+subscriptions — Claude Max, ChatGPT/Codex, Copilot, Grok, and whatever
 else this month brought. Each one hides its limits behind its own dashboard,
 counts in its own units, and resets on its own schedule. The only time you
 find out you're running low is when you hit the wall mid-task.
@@ -131,7 +131,7 @@ resets ("Limit reset").
 
 **4. Counting the money.** Your CLIs already log every request locally.
 Pane scans those logs (Claude, Codex, Grok, OpenCode, Devin CLI,
-Droid CLI, Antigravity, Cursor CSV, MiniMax CLI, Kimi Code, Qwen Code,
+Droid CLI, Antigravity, Grok Build's usage export, MiniMax CLI, Kimi Code, Qwen Code,
 the pi coding agent and its oh-my-pi / Step Code forks, the Hermes
 desktop app), prices each
 request with live per-model rates (LiteLLM / models.dev /
@@ -157,16 +157,15 @@ statistic — always on, no in-app switch — (random ID, version, which
 providers are enabled, provider success/failure counts — never amounts or
 error text) — see [Privacy](#privacy--security) for the full contract.
 
-## Providers (25 and counting)
+## Providers (24 and counting)
 
 | Provider | How Pane connects |
 |---|---|
 | Claude (Claude Code) | `%USERPROFILE%\.claude\.credentials.json` + Anthropic usage API; multi-account — every discovered config-dir login gets its own card; Cloud session credits bar counting down to its expiry; banked Rate Limit Resets claimable like Codex's |
 | Codex (Codex CLI) | `%USERPROFILE%\.codex\auth.json` + ChatGPT usage API, incl. reset-credit redemption; multi-account like Claude; sessions run inside Orca and session folders synced from other machines count toward spend; Auto-review counts as $0 since OpenAI made it free for ChatGPT sign-ins (2026-10-06) |
-| Cursor | Cursor's local state database + modern usage RPC; `cursor.com/api/usage-summary` keeps plan bars live when the RPC host is unreachable |
 | OpenCode (Go plan) | Official account-wide usage API (Go key from `auth.json`); local `opencode.db` for spend* |
 | GitHub Copilot | Copilot editor login or GitHub CLI (Credential Manager) + GitHub API |
-| Grok (Grok CLI) | `%USERPROFILE%\.grok\auth.json` + Grok billing/subscription APIs |
+| Grok (Grok Build, Grok CLI) | One card for both sign-ins: `%USERPROFILE%\.grok\auth.json` + Grok billing/subscription APIs for the weekly pool; the Grok Build desktop app's (formerly Cursor) local state database + usage RPC for its plan bars, with `cursor.com/api/usage-summary` keeping them live when the RPC host is unreachable |
 | Devin (Devin CLI) | `%APPDATA%\devin\credentials.toml` + GetUserStatus RPC; local CLI session store for spend |
 | Droid (Factory CLI) | Droid CLI login (`~/.factory/auth.v2.keyring`, read-only) + Factory billing limits API; local `~/.factory/sessions` for spend |
 | MiniMax | API key (Settings, env var, or CLI config) + token-plan API |

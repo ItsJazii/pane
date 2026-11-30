@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const ID: &str = "cursor";
-const NAME: &str = "Cursor";
+const NAME: &str = "Grok Build";
 
 fn state_db_path() -> Option<PathBuf> {
     let appdata = std::env::var("APPDATA").ok()?;
@@ -109,6 +109,120 @@ fn copy_capped(src: &std::path::Path, dst: &std::path::Path, cap: u64) -> std::i
 }
 
 /// Values in ItemTable are sometimes stored as JSON strings ("\"abc\"").
+/// Marker Grok Build desktop (Cursor 3.32+) puts in front of a sign-in
+/// token it sealed at rest. Older builds store the bare JWT.
+const SEALED_MARKER: &str = "cursor-safe-storage:";
+const SEALED_V1: &str = "cursor-safe-storage:v1:";
+const MAX_LOCAL_STATE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn local_state_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(PathBuf::from(appdata).join("Cursor").join("Local State"))
+}
+
+/// Windows DPAPI unseal for the calling user. No UI, no entropy — the
+/// same call Electron's safeStorage makes for the app's own master key.
+fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: sealed.len() as u32,
+        pbData: sealed.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|_| "Windows could not unlock the key".to_string())?;
+        if output.pbData.is_null() {
+            return Err("Windows returned no key".into());
+        }
+        let plain = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
+        Ok(plain)
+    }
+}
+
+/// The app's safeStorage master key: `os_crypt.encrypted_key` in
+/// `Local State` is base64 of "DPAPI" + a DPAPI blob for this user.
+fn safe_storage_key() -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let path = local_state_path().ok_or("APPDATA is not set")?;
+    let raw = super::read_small_text(&path, MAX_LOCAL_STATE_BYTES, "Local State")?;
+    let doc: Value = serde_json::from_str(&raw).map_err(|_| "Local State is not JSON".to_string())?;
+    let b64 = doc
+        .pointer("/os_crypt/encrypted_key")
+        .and_then(Value::as_str)
+        .ok_or("Local State has no key")?;
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| "key is not base64".to_string())?;
+    let sealed = blob.strip_prefix(b"DPAPI").ok_or("key is not DPAPI-sealed")?;
+    let key = dpapi_unprotect(sealed)?;
+    if key.len() != 32 {
+        return Err("key has the wrong length".into());
+    }
+    Ok(key)
+}
+
+/// Open one safeStorage value: "v10" + 12-byte nonce + AES-256-GCM
+/// ciphertext + 16-byte tag.
+fn open_safe_storage(key: &[u8], blob: &[u8]) -> Result<String, String> {
+    let body = blob.strip_prefix(b"v10").ok_or("unknown seal version")?;
+    if body.len() < 12 + 16 {
+        return Err("sealed value is too short".into());
+    }
+    let (nonce, rest) = body.split_at(12);
+    let (ciphertext, tag) = rest.split_at(rest.len() - 16);
+    let plain = super::droid::aes_gcm_decrypt(key, nonce, tag, ciphertext)?;
+    String::from_utf8(plain).map_err(|_| "unsealed value is not text".to_string())
+}
+
+/// A stored sign-in value as the token it holds. Bare tokens (builds
+/// before Grok Build sealed them) pass through untouched; sealed ones are
+/// opened with the app's own key. Errors never carry token material.
+fn unseal(stored: &str) -> Result<String, String> {
+    if !stored.starts_with(SEALED_MARKER) {
+        return Ok(stored.to_string());
+    }
+    use base64::Engine;
+    let b64 = stored
+        .strip_prefix(SEALED_V1)
+        .ok_or("this Grok Build version seals its sign-in in a format Pane does not know yet")?;
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| "sealed sign-in is not base64".to_string())?;
+    open_safe_storage(&safe_storage_key()?, &blob)
+}
+
+/// The stored access/refresh pair, unquoted and unsealed. A sealed
+/// access token that cannot be opened is an error (the card says so
+/// instead of asking for a re-login that would not help); an unreadable
+/// refresh token only costs the silent refresh.
+fn read_login() -> Result<(Option<String>, Option<String>), String> {
+    let (access_raw, refresh_raw) = read_state_values()?;
+    let access = match access_raw.map(|t| unquote(&t)).filter(|t| !t.is_empty()) {
+        Some(stored) => Some(unseal(&stored).map_err(|e| {
+            format!("Grok Build's saved sign-in could not be unlocked ({e})")
+        })?),
+        None => None,
+    };
+    let refresh = refresh_raw
+        .map(|t| unquote(&t))
+        .filter(|t| !t.is_empty())
+        .and_then(|stored| unseal(&stored).ok());
+    Ok((access, refresh))
+}
+
 fn unquote(v: &str) -> String {
     v.trim().trim_matches('"').to_string()
 }
@@ -160,7 +274,7 @@ pub async fn fetch_usage_csv() -> Option<String> {
         .lock()
         .ok()
         .and_then(|t| t.clone())
-        .or_else(|| read_state_values().ok()?.0.map(|t| unquote(&t)))
+        .or_else(|| read_login().ok()?.0)
     else {
         return stale();
     };
@@ -421,6 +535,12 @@ async fn attach_grok(s: &mut Snapshot, mut grok: tokio::task::JoinHandle<Option<
     }
 }
 
+/// Plan label from a `membershipType` code. Unified accounts report
+/// `unified_<tier>` ("unified_ultra"); the tier is the plan.
+fn membership_plan(code: &str) -> String {
+    title_case(code.strip_prefix("unified_").unwrap_or(code))
+}
+
 fn title_case(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
@@ -435,23 +555,14 @@ fn title_case(s: &str) -> String {
 }
 
 async fn fetch() -> Result<Snapshot, String> {
-    let (access_raw, refresh_raw) = read_state_values()?;
-    let Some(token_raw) = access_raw else {
+    let (access, refresh) = read_login()?;
+    let Some(stored) = access else {
         return Ok(Snapshot::no_credentials(
             ID,
             NAME,
-            "Cursor sign-in not found. Open Cursor and log in.",
+            "Grok Build sign-in not found. Open Grok Build and sign in.",
         ));
     };
-    let stored = unquote(&token_raw);
-    if stored.is_empty() {
-        return Ok(Snapshot::no_credentials(
-            ID,
-            NAME,
-            "Cursor sign-in not found. Open Cursor and log in.",
-        ));
-    }
-    let refresh = refresh_raw.map(|r| unquote(&r)).filter(|r| !r.is_empty());
 
     // Prefer a token we refreshed ourselves this run; the stored one may
     // be stale if Cursor hasn't been opened in a while.
@@ -520,7 +631,7 @@ async fn fetch() -> Result<Snapshot, String> {
         }
     }
     let Some(usage) = usage else {
-        return Err("Cursor session expired — open Cursor once to refresh it".into());
+        return Err("Grok Build session expired — open Grok Build once to refresh it".into());
     };
 
     let enabled = usage.get("enabled").and_then(Value::as_bool) != Some(false);
@@ -557,10 +668,18 @@ async fn fetch() -> Result<Snapshot, String> {
     let (plan_info, credit_grants, grok) =
         tokio::join!(plan_req, credits_req, fetch_grok_bot(&token));
 
-    let mut plan = plan_info
-        .ok()
-        .flatten()
-        .and_then(|p| p.get("planName").and_then(Value::as_str).map(title_case))
+    let plan_doc = plan_info.ok().flatten();
+    // `isMerged`: the account is unified under The X Subscription.
+    let is_merged = plan_doc
+        .as_ref()
+        .and_then(|p| p.get("isMerged"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mut plan = plan_doc
+        .as_ref()
+        .and_then(|p| p.pointer("/planInfo/planName").or_else(|| p.get("planName")))
+        .and_then(Value::as_str)
+        .map(title_case)
         .filter(|p| !p.is_empty());
     // Some accounts answer GetPlanInfo without a name — the Stripe
     // membership endpoint still knows ("pro", "ultra", ...).
@@ -579,7 +698,7 @@ async fn fetch() -> Result<Snapshot, String> {
                         plan = v
                             .get("membershipType")
                             .and_then(Value::as_str)
-                            .map(title_case)
+                            .map(membership_plan)
                             .filter(|p| !p.is_empty());
                     }
                 }
@@ -596,6 +715,21 @@ async fn fetch() -> Result<Snapshot, String> {
         (_, Some(e)) => (Some(e as i64), MONTH_MS),
         _ => (None, MONTH_MS),
     };
+
+    if is_merged {
+        let (balance, status) =
+            tokio::join!(connect_post("GetComplatCreditBalance", &token), usage_status(&token));
+        let metrics = unified_metrics(
+            plan_usage,
+            cycle_start.zip(cycle_end),
+            balance.ok().flatten().as_ref(),
+            status.as_ref(),
+        );
+        if metrics.is_empty() {
+            return Err("Grok Build reported no usage for this unified account".into());
+        }
+        return Ok(Snapshot::ok(ID, NAME, plan, metrics));
+    }
 
     let mut metrics = Vec::new();
 
@@ -644,7 +778,7 @@ async fn fetch() -> Result<Snapshot, String> {
     let api_pct = num(plan_usage.get("apiPercentUsed"));
     if let Some(auto) = auto_pct {
         metrics.push(
-            Metric::progress("Cursor Models", auto.clamp(0.0, 100.0), None)
+            Metric::progress("First-party Models", auto.clamp(0.0, 100.0), None)
                 .with_reset(resets_at, Some(period_ms)),
         );
     }
@@ -743,6 +877,95 @@ async fn fetch() -> Result<Snapshot, String> {
 
 /// Cursor's web session cookie is "<user_id>::<jwt>"; the user id is the
 /// part of the JWT `sub` claim after the "auth0|" prefix.
+/// The dashboard's Additional usage card for a unified account — this
+/// month's spend past the weekly pool and its limit. Optional: any
+/// failure just leaves the row off.
+async fn usage_status(token: &str) -> Option<Value> {
+    let (_, cookie) = session_cookie(token)?;
+    let resp = http()
+        .get("https://cursor.com/api/dashboard/v2/usage-status?scope=user")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Rows for an account unified under The X Subscription (Cursor, X and
+/// Grok merged — `GetPlanInfo.isMerged`). It has one weekly included
+/// pool instead of the two monthly ones, prepaid credits instead of
+/// grants, and "additional usage" instead of on-demand; Grok Bot draws
+/// from the same pool, so it has no row of its own. Shapes and rules
+/// follow upstream OpenUsage (robinebers/openusage#1693).
+///
+/// - **Weekly**: `planUsage.totalPercentUsed`, in the cycle the usage
+///   call reports (the weekly window on these accounts).
+/// - **Credits**: `GetComplatCreditBalance.usdRemainingCents`, when any
+///   is left (Connect JSON omits a zero balance).
+/// - **On-demand**: `usage-status.monthlyUsage` — against `limitCents`
+///   when there is one, the bare amount when there is none; off when
+///   the vendor says so or the limit is $0.
+fn unified_metrics(
+    plan_usage: &Value,
+    cycle: Option<(f64, f64)>,
+    credit_balance: Option<&Value>,
+    usage_status: Option<&Value>,
+) -> Vec<Metric> {
+    const WEEK_MS: i64 = 7 * 24 * 3_600_000;
+    let mut metrics = Vec::new();
+    if let Some(used) = num(plan_usage.get("totalPercentUsed"))
+        .or_else(|| num(plan_usage.get("autoPercentUsed")))
+    {
+        let (resets_at, period_ms) = match cycle {
+            Some((s, e)) if e > s => (Some(e as i64), (e - s) as i64),
+            Some((_, e)) => (Some(e as i64), WEEK_MS),
+            None => (None, WEEK_MS),
+        };
+        metrics.push(
+            Metric::progress("Weekly", used.clamp(0.0, 100.0), None)
+                .with_reset(resets_at, Some(period_ms)),
+        );
+    }
+    if let Some(left) = credit_balance
+        .and_then(|b| num(b.get("usdRemainingCents")))
+        .filter(|c| *c > 0.0)
+    {
+        metrics.push(Metric::text("Credits", dollars(left)));
+    }
+    let monthly = usage_status
+        .filter(|s| s.get("availability").and_then(Value::as_str).unwrap_or("available") == "available")
+        .and_then(|s| s.get("monthlyUsage"))
+        .filter(|m| m.get("additionalUsageOff").and_then(Value::as_bool) != Some(true));
+    if let Some(m) = monthly {
+        let used = num(m.get("usedCents")).unwrap_or(0.0).max(0.0);
+        match num(m.get("limitCents")) {
+            Some(limit) if limit > 0.0 => {
+                let resets_at = iso_ms(m.get("resetsAt"));
+                let period_ms = match (iso_ms(m.get("periodStart")), resets_at) {
+                    (Some(s), Some(r)) if r > s => r - s,
+                    _ => 30 * 24 * 3_600_000,
+                };
+                metrics.push(
+                    Metric::progress(
+                        "On-demand",
+                        (used / limit * 100.0).clamp(0.0, 100.0),
+                        Some(format!("{} / {}", dollars(used), dollars(limit))),
+                    )
+                    .with_reset(resets_at, Some(period_ms)),
+                );
+            }
+            // A $0 limit is the vendor's "off".
+            Some(_) => {}
+            None if used > 0.0 => metrics.push(Metric::text("On-demand", dollars(used))),
+            None => {}
+        }
+    }
+    metrics
+}
+
 fn session_cookie(token: &str) -> Option<(String, String)> {
     let sub = jwt_sub(token)?;
     let user_id = sub.split('|').next_back().unwrap_or(&sub).to_string();
@@ -766,7 +989,7 @@ fn iso_ms(v: Option<&Value>) -> Option<i64> {
 /// accounts add `teamUsage.{pooled,onDemand}`. Credits and bonus rows live
 /// only behind the RPC, so this card is the plan bars alone.
 async fn summary_fetch(token: &str) -> Result<Snapshot, String> {
-    let (_, cookie) = session_cookie(token).ok_or("could not decode Cursor session token")?;
+    let (_, cookie) = session_cookie(token).ok_or("could not decode Grok Build session token")?;
     let resp = http()
         .get("https://cursor.com/api/usage-summary")
         .header("Cookie", &cookie)
@@ -784,6 +1007,17 @@ async fn summary_fetch(token: &str) -> Result<Snapshot, String> {
 }
 
 fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
+    // A unified account's weekly pool is not in this report (its plan
+    // block is the monthly dollar budget). Building the legacy rows from
+    // it would show pools the account does not have — no card from here;
+    // the RPC error surfaces and the last good card stays.
+    if doc
+        .get("membershipType")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("unified_"))
+    {
+        return None;
+    }
     let individual = doc.get("individualUsage").filter(|v| v.is_object());
     let team = doc.get("teamUsage").filter(|v| v.is_object());
     // A disabled individual plan is "no personal meter", not "no card".
@@ -805,7 +1039,7 @@ fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
     let plan = doc
         .get("membershipType")
         .and_then(Value::as_str)
-        .map(title_case)
+        .map(membership_plan)
         .filter(|p| !p.is_empty());
     let limit_type = doc
         .get("limitType")
@@ -830,7 +1064,7 @@ fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
     let mut metrics = Vec::new();
     if let Some(auto) = auto_pct {
         metrics.push(
-            Metric::progress("Cursor Models", auto.clamp(0.0, 100.0), None)
+            Metric::progress("First-party Models", auto.clamp(0.0, 100.0), None)
                 .with_reset(resets_at, Some(period_ms)),
         );
     }
@@ -939,7 +1173,7 @@ fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
 /// Pre-2025 request-quota accounts: the old REST endpoint with the web
 /// session cookie, counting requests instead of dollars.
 async fn legacy_fetch(token: &str) -> Result<Snapshot, String> {
-    let (user_id, cookie) = session_cookie(token).ok_or("could not decode Cursor session token")?;
+    let (user_id, cookie) = session_cookie(token).ok_or("could not decode Grok Build session token")?;
 
     let usage_req = http()
         .get(format!("https://cursor.com/api/usage?user={user_id}"))
@@ -953,7 +1187,7 @@ async fn legacy_fetch(token: &str) -> Result<Snapshot, String> {
 
     let usage_resp = usage_resp.map_err(|e| format!("usage request: {e}"))?;
     if usage_resp.status().as_u16() == 401 || usage_resp.status().as_u16() == 403 {
-        return Err("Cursor session expired — open Cursor once to refresh it".into());
+        return Err("Grok Build session expired — open Grok Build once to refresh it".into());
     }
     if !usage_resp.status().is_success() {
         return Err(format!("usage endpoint: HTTP {}", usage_resp.status()));
@@ -967,7 +1201,7 @@ async fn legacy_fetch(token: &str) -> Result<Snapshot, String> {
                 plan = v
                     .get("membershipType")
                     .and_then(Value::as_str)
-                    .map(title_case);
+                    .map(membership_plan);
             }
         }
     }
@@ -1061,7 +1295,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                ("progress", "Cursor Models"),
+                ("progress", "First-party Models"),
                 ("progress", "Other Models"),
                 ("text", "Total usage")
             ]
@@ -1124,7 +1358,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                ("progress", "Cursor Models"),
+                ("progress", "First-party Models"),
                 ("progress", "Other Models"),
                 ("progress", "On-demand")
             ]
@@ -1164,7 +1398,7 @@ mod tests {
             .expect("pool bar");
         assert_eq!(total.kind, "progress");
         assert_eq!(total.detail.as_deref(), Some("$500 / $2000 this cycle"));
-        assert!(snap.metrics.iter().all(|m| m.label != "Cursor Models"));
+        assert!(snap.metrics.iter().all(|m| m.label != "First-party Models"));
     }
 
     #[test]
@@ -1370,3 +1604,147 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod sealed_login_tests {
+    use super::{open_safe_storage, unseal};
+
+    #[test]
+    fn a_bare_token_passes_through() {
+        assert_eq!(unseal("eyJhbGciOi.payload.sig").unwrap(), "eyJhbGciOi.payload.sig");
+    }
+
+    #[test]
+    fn an_unknown_seal_version_is_an_error_not_a_token() {
+        let err = unseal("cursor-safe-storage:v9:AAAA").unwrap_err();
+        assert!(err.contains("does not know"), "{err}");
+        assert!(!err.contains("AAAA"), "errors must not echo the stored value");
+    }
+
+    #[test]
+    fn a_sealed_value_opens_with_its_key() {
+        let key = [7u8; 32];
+        let nonce = [3u8; 12];
+        let (ciphertext, tag) =
+            crate::providers::droid::aes_gcm_encrypt(&key, &nonce, b"header.payload.signature").unwrap();
+        let mut blob = b"v10".to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        blob.extend_from_slice(&tag);
+        assert_eq!(open_safe_storage(&key, &blob).unwrap(), "header.payload.signature");
+
+        // Wrong key, a flipped byte, a foreign prefix and a short blob
+        // all fail closed.
+        assert!(open_safe_storage(&[8u8; 32], &blob).is_err());
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_safe_storage(&key, &tampered).is_err());
+        let mut foreign = blob.clone();
+        foreign[2] = b'9';
+        assert!(open_safe_storage(&key, &foreign).is_err());
+        assert!(open_safe_storage(&key, b"v10short").is_err());
+    }
+}
+
+#[cfg(test)]
+mod unified_account_tests {
+    use super::{membership_plan, unified_metrics};
+    use serde_json::json;
+
+    // Shapes from upstream OpenUsage's CursorUnifiedAccountTests
+    // (robinebers/openusage#1693).
+    fn plan_usage() -> serde_json::Value {
+        json!({ "autoPercentUsed": 0.1083130246412131, "bonusTooltip": "x", "totalPercentUsed": 0.1083130246412131 })
+    }
+    const CYCLE: Option<(f64, f64)> = Some((1_794_728_276_119.0, 1_795_333_076_119.0));
+
+    fn status(monthly: serde_json::Value) -> serde_json::Value {
+        let mut m = monthly;
+        m["periodStart"] = json!("2026-11-01T00:00:00.000Z");
+        m["resetsAt"] = json!("2026-12-01T00:00:00.000Z");
+        json!({ "availability": "available", "monthlyUsage": m })
+    }
+
+    #[test]
+    fn one_weekly_pool_with_credits_and_no_cap() {
+        let balance = json!({ "cursorCreditPendingCents": "0", "usdRemainingCents": "581149" });
+        let status = status(json!({ "additionalUsageOff": false, "limitCents": null, "usedCents": 0 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, Some(&balance), Some(&status));
+        let labels: Vec<&str> = rows.iter().map(|m| m.label.as_str()).collect();
+        // Nothing spent past the pool and no limit: no On-demand row.
+        assert_eq!(labels, ["Weekly", "Credits"]);
+        assert!((rows[0].used_percent.unwrap() - 0.1083).abs() < 0.0001);
+        assert_eq!(rows[0].resets_at, Some(1_795_333_076_119));
+        assert_eq!(rows[0].period_ms, Some(7 * 24 * 3_600_000));
+        assert_eq!(rows[1].value.as_deref(), Some("$5811"));
+    }
+
+    #[test]
+    fn additional_usage_against_a_monthly_limit() {
+        let status = status(json!({ "additionalUsageOff": false, "limitCents": 10000, "usedCents": 2500 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, Some(&json!({})), Some(&status));
+        let labels: Vec<&str> = rows.iter().map(|m| m.label.as_str()).collect();
+        // Connect JSON omits a zero balance: no Credits row.
+        assert_eq!(labels, ["Weekly", "On-demand"]);
+        let od = &rows[1];
+        assert_eq!(od.used_percent, Some(25.0));
+        assert_eq!(od.detail.as_deref(), Some("$25.00 / $100"));
+        assert_eq!(od.period_ms, Some(30 * 24 * 3_600_000));
+        assert!(od.resets_at.is_some());
+    }
+
+    #[test]
+    fn additional_usage_without_a_limit_shows_what_was_spent() {
+        let status = status(json!({ "limitCents": null, "usedCents": 1234 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, None, Some(&status));
+        assert_eq!(rows[1].label, "On-demand");
+        assert_eq!((rows[1].kind.as_str(), rows[1].value.as_deref()), ("text", Some("$12.34")));
+    }
+
+    #[test]
+    fn additional_usage_that_is_off_has_no_row() {
+        for monthly in [
+            json!({ "additionalUsageOff": true, "limitCents": null, "usedCents": 500 }),
+            json!({ "limitCents": 0, "usedCents": 0 }),
+        ] {
+            let rows = unified_metrics(&plan_usage(), CYCLE, None, Some(&status(monthly.clone())));
+            assert_eq!(rows.len(), 1, "{monthly}");
+        }
+        let mut unavailable = status(json!({ "limitCents": 10000, "usedCents": 2500 }));
+        unavailable["availability"] = json!("unavailable");
+        assert_eq!(unified_metrics(&plan_usage(), CYCLE, None, Some(&unavailable)).len(), 1);
+        // The optional calls failing leaves the pool bar alone.
+        assert_eq!(unified_metrics(&plan_usage(), CYCLE, None, None).len(), 1);
+        // No percent at all: nothing to show.
+        assert!(unified_metrics(&json!({}), CYCLE, None, None).is_empty());
+    }
+
+    #[test]
+    fn the_rest_fallback_paints_no_legacy_rows_for_a_unified_account() {
+        // Upstream's unified usage-summary fixture: a monthly dollar
+        // budget, no weekly pool.
+        let doc = json!({
+            "billingCycleEnd": "2026-12-01T00:00:00.000Z", "billingCycleStart": "2026-11-01T00:00:00.000Z",
+            "isUnlimited": false,
+            "individualUsage": {
+                "onDemand": { "enabled": false, "limit": null, "remaining": null, "used": 0 },
+                "plan": { "enabled": true, "limit": 55395, "remaining": 55395, "used": 0 }
+            },
+            "limitType": "user", "membershipType": "unified_ultra", "teamUsage": {}
+        });
+        assert!(super::summary_snapshot(&doc).is_none());
+        // The same report for a legacy plan still builds its card.
+        let mut legacy = doc;
+        legacy["membershipType"] = json!("ultra");
+        legacy["individualUsage"]["plan"]["autoPercentUsed"] = json!(10.0);
+        assert!(super::summary_snapshot(&legacy).is_some());
+    }
+
+    #[test]
+    fn unified_membership_codes_read_as_the_tier() {
+        assert_eq!(membership_plan("unified_ultra"), "Ultra");
+        assert_eq!(membership_plan("pro"), "Pro");
+        assert_eq!(membership_plan("free"), "Free");
+    }
+}

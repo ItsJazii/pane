@@ -168,6 +168,9 @@ fn route(method: &tiny_http::Method, url: &str) -> (u16, String) {
                     .unwrap_or_else(|_| "[]".into());
                 (200, body)
             } else if let Some(id) = path.strip_prefix("/v1/usage/") {
+                // Cursor became Grok Build and shares the Grok card; the
+                // old id keeps answering for scripts written against it.
+                let id = if id == "cursor" { "grok" } else { id };
                 match latest().lock() {
                     Ok(v) => v
                         .as_array()
@@ -394,6 +397,20 @@ mod tests {
 
         let (missing, _) = route(&tiny_http::Method::Get, "/v1/usage/onenewapi");
         assert_eq!(missing, 404);
+    }
+
+    #[test]
+    fn the_retired_cursor_id_answers_with_the_grok_card() {
+        let _guard = route_test_lock();
+        publish(&[Snapshot::ok("grok", "Grok", Some("SuperGrok".into()), vec![])]);
+        let (status, body) = route(&tiny_http::Method::Get, "/v1/usage/cursor");
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["providerId"], "grok");
+        assert_eq!(v["displayName"], "Grok");
+        // No Grok card published: the old id is a plain 404, like any other.
+        publish(&[]);
+        assert_eq!(route(&tiny_http::Method::Get, "/v1/usage/cursor").0, 404);
     }
 
     fn route_test_lock() -> std::sync::MutexGuard<'static, ()> {

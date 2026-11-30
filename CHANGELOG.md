@@ -2,7 +2,40 @@
 
 ## Unreleased
 
+### Changed
+- **Cursor and Grok are one Grok card.** Cursor became the Grok Build
+  desktop app and now shares The X Subscription with Grok, so the two
+  cards are merged. The card shows the Grok account's weekly pool and
+  the Grok Build desktop app's plan bars together, and adds up spend
+  from both. It works with either sign-in alone: only the Grok CLI, or
+  only the desktop app. A saved Cursor card's position, row order,
+  hidden rows, stars and tray pin carry over, and the card is on if
+  either old card was. The "Cursor Models" row is now "First-party
+  Models", the name Grok Build uses. In the local API the card is
+  `grok`; `/v1/usage/cursor` still answers with it.
+- **The Grok pool bar is called "Weekly".** It was the vague "Usage".
+  Stars and the tray pin on it carry over. A new "Grok Build" bar shows
+  how much of that pool coding used, and a "Used by" row behind Show
+  more lists the other products ("Grok Chat 3%").
+- On a Grok subscription, the free Grok Build desktop plan's two
+  monthly pools stay off the card while they are untouched.
+- **Accounts unified under The X Subscription are read as one pool.**
+  A merged Cursor, X and Grok account shows a single Weekly bar, its
+  prepaid Credits and this month's On-demand (additional) usage, with
+  no separate model-pool or Grok Bot bars. This follows how upstream
+  OpenUsage reads these accounts; it has not been run against a real
+  unified account in Pane yet.
+- Links on the card go to the new dashboard at grok.com/dashboard.
+
 ### Fixed
+- **Grok's Extra usage cap is in dollars.** It showed the cents xAI
+  reports ("2500 cap"); it now reads "$25 cap".
+- **Grok Build desktop usage loads again.** The renamed app (Cursor
+  3.32 and later) encrypts its saved sign-in on disk, so Pane showed
+  "session expired" and lost the plan bars and that account's spend.
+  Pane now opens the sign-in the way the app does, in memory, for your
+  Windows user only. When something really is wrong, the message names
+  Grok Build and no longer suggests a re-login that would not help.
 - **The popover no longer opens with its bottom under the taskbar.** On a
   PC with two monitors at different display scales (say 100% and 125%),
   opening Pane on one after the other placed it by its old size, so the
