@@ -222,7 +222,7 @@ async fn fetch() -> Result<Snapshot, String> {
                 // The probe only needs the status, but still bound the
                 // body — no unbounded reads anywhere on this card.
                 let _ = bounded_text(resp, MAX_BODY).await;
-                let (chip, metrics) = plan_metrics(spend::month_to_date_cost(ID));
+                let (chip, metrics) = plan_metrics(spend::step_plan_month_cost());
                 return Ok(Snapshot::ok(ID, NAME, chip, metrics));
             }
             Err("key was rejected — paste a fresh key in Settings (gear icon)".into())
@@ -233,11 +233,20 @@ async fn fetch() -> Result<Snapshot, String> {
 /// Step Plan rows for a plan-only key (one the wallet endpoints rejected
 /// outright): this month's "Plan Credits" estimated from local spend, as
 /// text — the plan's pool size isn't readable, and a bar against an
-/// unknown pool would lie.
+/// unknown pool would lie. The estimate only counts log rows on an
+/// identified plan route (`stepfun-step-plan`/`stepfun-ai-step-plan`
+/// providers in Step Code/pi/OpenCode logs) — PAYG `stepfun*` routes,
+/// `step`-named vendors, inferred step-* model names and foreign routes
+/// are left out rather than guessed. `Some(0)` means a completed scan
+/// found none — it doesn't prove the account itself was quiet.
 fn plan_metrics(month_cost_usd: Option<f64>) -> (Option<String>, Vec<Metric>) {
-    let estimate = month_cost_usd
-        .map(|usd| format!("≈{:.0}M Credits this month · est. from logs", usd * CNY_PER_USD))
-        .unwrap_or_else(|| "Estimating…".into());
+    let estimate = match month_cost_usd {
+        Some(usd) if usd > 0.0 => {
+            format!("≈{:.0}M Credits this month · est. from identified plan routes", usd * CNY_PER_USD)
+        }
+        Some(_) => "No identified Step Plan spend in local logs".into(),
+        None => "Estimating…".into(),
+    };
     (Some("Step Plan".to_string()), vec![Metric::text("Plan Credits", estimate)])
 }
 
@@ -518,7 +527,14 @@ mod tests {
             m.value.as_deref().is_some_and(|v| v.contains("≈30M Credits")),
             "value={:?}", m.value
         );
-        // Before the first spend scan: no 0% bar, just "Estimating…".
+        // A finished scan with no identified plan rows says so — no
+        // bar, and unknown/PAYG traffic isn't evidence of a quiet plan.
+        let (_, metrics) = plan_metrics(Some(0.0));
+        assert_eq!(
+            metrics[0].value.as_deref(),
+            Some("No identified Step Plan spend in local logs")
+        );
+        // Before the first spend scan: just "Estimating…".
         let (_, metrics) = plan_metrics(None);
         assert_eq!(metrics[0].value.as_deref(), Some("Estimating…"));
     }

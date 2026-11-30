@@ -32,6 +32,13 @@ price changes) are applied by each request's own timestamp. A model no
 source can price keeps its token count and shows as unpriced — never a
 guessed dollar amount.
 
+One ground rule for every card: **spend belongs to the app that used it,
+not to the vendor that billed it.** Every model a CLI drives — first-party,
+BYOK, gateway, router — counts toward that app's own card, priced by the
+route that served it. The only exceptions are usage-sharing agents: pi /
+oh-my-pi rows land on the card of the account each message billed, and
+Step Code (StepFun's own pi fork) lands on StepFun.
+
 ---
 
 ## Claude (Claude Code)
@@ -71,8 +78,7 @@ guessed dollar amount.
   parent's message under a fresh request id are deduplicated. Sessions
   of the pi coding agent that drove this Claude account
   (`~\.pi\agent\sessions`, providers `anthropic`/`claude-agent-sdk`;
-  oh-my-pi writes the same format under `~\.omp\agent\sessions`, and
-  Step Code under `~\.stepcode\agent\sessions`)
+  oh-my-pi writes the same format under `~\.omp\agent\sessions`)
   fold into this card's spend — pi's own recorded cost when present,
   catalog pricing otherwise. Claude Fable 5.2 / Mythos 5.2 price at
   Anthropic's published card ($8 in / $40 out / $0.20 cache read /
@@ -81,10 +87,18 @@ guessed dollar amount.
   name than the one Claude Code asked for; when the logged name has no
   price, the row is priced and named by the log line's
   `requestedModel` instead.
+  Sessions Claude Code runs against MiniMax's or AihubMix's
+  Anthropic-compatible endpoints (`ANTHROPIC_BASE_URL`) stay on this card
+  too — BYOK usage inside the app counts as the app's usage, priced by
+  the route that served it.
 - **Weekly capacity row:** while the Weekly window runs, Pane sums what
   this card's logs recorded inside it and estimates what 100% of the
   limit is worth — tokens plus API-equivalent dollars (list prices, not
-  what you pay). A week Pane actually sees reach 100% is saved as an
+  what you pay). The estimate only counts models that look first-party
+  (`claude-*`/`anthropic/claude-*` names) — clearly foreign models are
+  excluded, though model names alone cannot distinguish same-model
+  BYOK, so it's only an estimate, never proof of billing. A week Pane
+  actually sees reach 100% is saved as an
   observed sample, frozen at completion; a week that resets first is
   marked incomplete. Hover the value for history and the observed
   average. Usage on other devices or a shared account isn't counted, so
@@ -129,10 +143,13 @@ guessed dollar amount.
   Pi coding agent sessions that drove this Codex account (provider
   `openai-codex`) fold into this card's spend the same way they do for
   Claude. Turns logged as `kimi-oauth/…` or `moonshot-ai/…` (a router
-  pointed at the Kimi plan) move to the Kimi Code card instead.
+  pointed at the Kimi plan) stay on this card too — usage inside Codex
+  counts here, priced by the route.
 - **Weekly capacity row:** same as Claude — an in-window estimate of
   what 100% of the weekly limit is worth (tokens + API-equivalent
-  dollars), a frozen "observed" sample once Pane sees the window hit
+  dollars) from models that look first-party (`gpt-*`, `codex-*`,
+  `o1`/`o3`/`o4` — a model-based guess, not proof of billing), a frozen
+  "observed" sample once Pane sees the window hit
   100%, an "incomplete" mark when it resets first, and a per-week
   history with the observed average on hover.
 
@@ -173,7 +190,10 @@ guessed dollar amount.
   is only used on OpenCode 1 installs and can never revive an account
   you logged out of in v2. Extra profiles come from `OPENCODE_HOME`,
   `~\.local\share\opencode-*`, and the same scan roots as Claude/Codex
-  (one card per login). Every `opencode*.db` channel database (stable,
+  (one card per login). An extra dir that holds ledgers but names no
+  Go login — a BYOK-only install — still folds its external-provider
+  spend onto the base card, minus any `opencode-go` rows (that history
+  could belong to a different login). Every `opencode*.db` channel database (stable,
   `-next`, …) is read live and read-only for spend — message costs your
   own OpenCode history already contains; OpenCode 2's `session_message`
   table is unioned with OpenCode 1's `message` table and the rows v2
@@ -189,11 +209,16 @@ guessed dollar amount.
   `opencode*.db` (rolling 5-hour session, UTC Monday-start week, monthly
   cycle anchored to your first-ever Go usage) — the fallback counts
   this PC only. Dollar spend rows are always computed locally, from
-  the cost OpenCode records per message. When OpenCode records `$0`
+  the cost OpenCode records per message — a message's token total
+  includes the cache read/write counters OpenCode logs separately, so
+  cache-only turns count too. When OpenCode records `$0`
   with real tokens (its own price table doesn't know the model, e.g.
   brand-new `qwen4-max` on Go), Pane prices the tokens through its own
   price chain instead. `-free` / `:free` models, Zen (`opencode`)
-  rows, and models no source prices stay at OpenCode's `$0`.
+  rows, and models no source prices stay at OpenCode's `$0`. Every
+  provider routed through OpenCode — Go, Zen, AihubMix, StepFun, any
+  configured gateway — counts on this card: Step models used through
+  OpenCode Go or Zen stay here, not on the StepFun card.
 
 ## GitHub Copilot
 
@@ -294,9 +319,10 @@ guessed dollar amount.
   token_usage table, frozen July 2026 but still read for its history)
   plus mcode's `%USERPROFILE%\.minimax\v2\sqlite\runtime-state.sqlite`
   (`local_runtime_token_usage`, model joined from the turn's assistant
-  `context_usage_telemetry`) — and from Claude Code sessions that ran against MiniMax's
-  Anthropic-compatible endpoint (those log MiniMax models into
-  `~\.claude\projects\` and are re-routed here from the Claude card).
+  `context_usage_telemetry`). Claude Code sessions run against MiniMax's
+  Anthropic-compatible endpoint log MiniMax models into `~\.claude\projects\`
+  — they count on the Claude card (the app's own usage), priced at
+  MiniMax's rates.
 - **Calls:** via the mcode login — `agent.minimax.io` matrix POST
   `user/get_user_extra_info` with mcode's request signing
   (`yy`/`x-timestamp`/`x-signature`; required — without a default
@@ -377,11 +403,12 @@ guessed dollar amount.
   home) — `session*.jsonl.zstd` (zstd-framed JSONL, possibly several
   concatenated frames; a frame still being written stops the decode
   early and is retried next scan) or plain `session*.jsonl`. Each
-  assistant turn bills the route its request logged — `deepseek-*`
-  providers (account sign-in and API key alike) price at DeepSeek's
-  official platform rates on the DeepSeek card, `aihubmix` routes land
-  on the AihubMix card at the gateway's own card, and other providers
-  are skipped. With no pasted key, a machine that has Harness sessions
+  assistant turn bills the route its request logged — but every route
+  lands on the DeepSeek card: `deepseek-*` providers (account sign-in
+  and API key alike) price at DeepSeek's official platform rates,
+  `aihubmix` routes price at the gateway's own card, and other billing
+  providers are priced by their logged model — tokens counted unpriced
+  when no source knows them, never skipped. With no pasted key, a machine that has Harness sessions
   still gets a DeepSeek card — plan chip "Harness" — whose only section
   is that local spend.
 
@@ -412,25 +439,34 @@ guessed dollar amount.
   not — and StepFun's API has no plan-quota endpoint, so a plan-only
   key (one the wallet endpoints reject) shows a "Plan Credits" text
   estimate of this month's Credits from local logs (USD spend × 7,
-  since 1M Credit = ¥1 at model list price). Local spend for `step-*`
-  models used through
-  Claude Code, Codex, or OpenCode against the Step Plan endpoint routes
-  to this card (models.dev catalog, falling back to baked StepFun list
-  prices; `step-5-preview` is priced from Artificial Analysis — $1.00 in /
-  $2.70 out / $0.05 cache hit — because StepFun's own price pages omit
-  it). Token-billed `stepaudio-*` chat models price the same way;
-  models with no public token rate — `step-router-v1`, per-image
-  `step-image-edit-2`, character-billed TTS and hour-billed ASR — stay
-  unpriced ⚠ rather than guess. A
-  Claude Code run from its own `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-step`)
-  with no Claude login is scanned too, so API-key sessions against
-  StepFun count here. pi, oh-my-pi, and Step Code sessions
-  (`~\.pi\agent\sessions`, `~\.omp\agent\sessions`,
-  `~\.stepcode\agent\sessions`) with a `step` or `stepfun*`
-  provider name (Step Code logs `step`; `stepfun-cn` is omp's CN
-  endpoint) or a `step-*`/`stepaudio-*`
-  model on any provider route here as well; `aihubmix` provider rows
-  land on the AihubMix card.
+  since 1M Credit = ¥1 at model list price). The estimate only counts
+  rows whose logged provider names an identified plan route —
+  `stepfun-step-plan` / `stepfun-ai-step-plan` in pi, oh-my-pi, Step
+  Code or OpenCode logs. `step`/`stepfun*`/`stepfun-ai` providers are
+  vendor and pay-as-you-go routes — they don't say which plan paid —
+  and a `step-*` model name on another provider is a guess at most, so
+  neither feeds the estimate. Step models used *through other apps* (a
+  `step-*` slug in Claude, Codex or OpenCode history) still count on
+  those apps' own cards; only the explicitly plan-tagged OpenCode rows
+  also join the estimate.
+  Step models here price at the models.dev catalog, falling back to
+  baked StepFun list prices (`step-5-preview` from Artificial
+  Analysis — $1.00 in / $2.70 out / $0.05 cache hit — because StepFun's
+  own price pages omit it). Token-billed `stepaudio-*` chat models
+  price the same way; models with no public token rate —
+  `step-router-v1`, per-image `step-image-edit-2`, character-billed TTS
+  and hour-billed ASR — stay unpriced ⚠ rather than guess. Local spend
+  on this card comes from
+  Step Code — StepFun's own CLI (`~\.stepcode\agent\sessions`,
+  `STEP_CODING_AGENT_SESSION_DIR`/`STEP_CODING_AGENT_DIR` overrides):
+  it's a pi fork, and since Step Code *is* the StepFun app every
+  billing route its sessions drove lands here — `step`/`stepfun*`
+  providers, `aihubmix`, and any BYOK route alike. Ordinary pi and
+  oh-my-pi sessions (`~\.pi\agent\sessions`, `~\.omp\agent\sessions`)
+  land on the card of the account each message billed; rows with a
+  `step`/`stepfun*` provider, or a `step-*`/`stepaudio-*` model on an
+  unrecognized provider, land on this card — and only the identified
+  `stepfun*-step-plan` rows count toward the Plan Credits estimate.
 
 ## Kimi Code
 
@@ -495,12 +531,11 @@ guessed dollar amount.
   `kimi-code/k3` and K2.7 Code `kimi-for-coding`; those map to the same
   cards as `kimi-k3.1-pro`, `kimi-k3` and `kimi-k2.7-code`.
   Codex (and Claude) sessions that log `kimi-oauth/…` or `moonshot-ai/…`
-  via a router move those spend rows here, prefix peeled, so they do not
-  stay on the Codex/Claude card.
+  via a router keep those spend rows on the Codex/Claude card — Moonshot
+  billed them, but the usage happened inside that app.
   The leftover Kimi API (Moonshot) card is hidden while this card is
   connected. Switching **Kimi API** off in Customize still skips the
-  wallet fetch (no API bar, no `api.moonshot.ai|cn` call). If the Kimi
-  card is off, local session spend stays on moonshot.
+  wallet fetch (no API bar, no `api.moonshot.ai|cn` call).
 
 ## Hermes (Nous Research desktop)
 
@@ -515,10 +550,9 @@ guessed dollar amount.
   billing backends (AihubMix, MiniMax, a custom URL, …), and session count.
   Hermes's internal title/approval tasks still count toward real usage but
   do not replace that model summary. Today / Yesterday / Last 30 Days spend
-  (with a per-model breakdown on hover) sits behind Show more.
-  MiniMax-routed sessions join the MiniMax spend slice; OpenRouter-routed
-  sessions join OpenRouter (including custom URLs pointed at those hosts).
-  AihubMix and other custom OpenAI-compatible URLs stay on Hermes. Scoped
+  (with a per-model breakdown on hover) sits behind Show more. Every
+  billing route lands on this card — MiniMax, OpenRouter, AihubMix, a
+  custom OpenAI-compatible URL; the route only scopes the price. Scoped
   AihubMix pricing covers HY4 Preview, Qwen3.8 Flash, and the dated
   Qwen3.8-Max-0902 spellings without leaking those gateway rates to other
   routes.
@@ -552,37 +586,31 @@ guessed dollar amount.
 - **Calls:** `aihubmix.com/v1/dashboard/billing/subscription` (spending
   limit) and `/usage` (month-to-date usage).
 - **Shows:** usage metered against your account's spending limit, plan.
-  Requests routed through OpenCode also appear in the Total Spend donut
-  from OpenCode's local log, same as any other OpenCode model. Claude
-  Code sessions pointed at AihubMix's Anthropic-compatible endpoint
-  (qwen-family models in `~\.claude\projects\` logs, matched
-  case-insensitively) are re-routed here from the Claude card, the same
-  way MiniMax-routed sessions are. That includes AihubMix's
-  `coding-qwen4-max-preview` Token Plan model, priced at AihubMix's
-  published card ($0.353 in / $1.059 out / $0.0441 cache read /
-  $0.4412 cache write); AihubMix logs those replies as
+  Spend on this card comes from pi / oh-my-pi session rows carrying
+  `provider: "aihubmix"` — the billed account's own traffic. AihubMix
+  traffic inside *other* apps counts on those apps' cards instead:
+  requests routed through OpenCode appear in the OpenCode card and the
+  Total Spend donut like any other OpenCode model, and Claude Code
+  sessions pointed at AihubMix's Anthropic-compatible endpoint
+  (qwen/deepseek/gemini/hy4 models in `~\.claude\projects\` logs) stay
+  on the Claude card — priced at AihubMix's card either way. That
+  includes AihubMix's `coding-qwen4-max-preview` Token Plan model,
+  priced at AihubMix's published card ($0.353 in / $1.059 out / $0.0441
+  cache read / $0.4412 cache write); AihubMix logs those replies as
   `qwen4-max-preview`, so Pane prices them by the requested model.
-  When an AihubMix key is configured,
-  DeepSeek, Gemini and Hy4 (`hy4`) rows move the same way (e.g. the
-  `deepseek-flash` alias for deepseek-v4.1-flash, and Gemini 4 Argon).
-  Claude Code logs don't record which gateway served a request, so this
-  is a best guess: qwen rows are assumed to come via AihubMix (sessions
-  run through Alibaba's own Anthropic-compatible proxy would land here
-  too), and so are DeepSeek, Gemini and Hy4 rows once an AihubMix key
-  is configured — sessions run against DeepSeek's or Tencent's own
-  Anthropic-compatible endpoints, or another gateway that serves bare
-  `gemini-*`/`hy4` slugs, would land here too, including history from
-  before the key was added. Without an AihubMix key those rows stay on
-  the Claude card.
-  pi / oh-my-pi session rows carrying `provider: "aihubmix"` fold in
-  the same way.
+  Claude Code logs don't record which gateway served a request, so
+  that gateway pricing is a best guess: qwen rows are assumed to come
+  via AihubMix (sessions run through Alibaba's own Anthropic-compatible
+  proxy price the same way), and so are DeepSeek, Gemini and Hy4 rows.
+  The rows never leave the Claude
+  card on a guess; only the price follows the probable route.
 - **New models:** when a row AihubMix billed uses a model no other
   source can price, Pane prices it from AihubMix's own public price
   list (`aihubmix.com/api/v1/models`, fetched without a key, about once
   a day and only on PCs that use AihubMix). This applies to pi /
   oh-my-pi, Hermes and DeepSeek Harness rows on the `aihubmix` route,
   and to Claude Code rows whose model nothing else knows — those are
-  named `aihubmix/<model>` and move to this card when a key is set up.
+  named `aihubmix/<model>` in the breakdown so the price source shows.
   Claude-named models are left out of that, because Claude Code's logs
   can't tell a native Anthropic session from a gateway one.
   Prices Pane already has are never replaced by this list, and

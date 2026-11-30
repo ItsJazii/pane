@@ -319,17 +319,38 @@ fn discover_from(
     out
 }
 
-/// Extra homes that have a Go key, including dirs that share a
-/// fingerprint with the default login. Cards stay one-per-fingerprint;
-/// spend merges every ledger onto the matching card.
-pub fn extra_ledger_homes() -> Vec<(String, String, PathBuf)> {
+/// An extra OpenCode data dir worth reading for spend. `external_only`
+/// marks a home with no Go identity of its own — a BYOK-only install.
+/// Its ledger is real local usage, but `opencode-go` rows in it could
+/// belong to a different login's history, so `spend_events` drops them.
+pub struct LedgerHome {
+    pub id: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub external_only: bool,
+}
+
+impl LedgerHome {
+    /// The ledger rows this home contributes to spend: everything for an
+    /// identified home, only non-Go billing routes for a BYOK-only one.
+    pub fn spend_events(&self) -> Vec<CostEvent> {
+        collect_cost_events_in(&self.dir)
+            .into_iter()
+            .filter(|e| !self.external_only || e.4 != "opencode-go")
+            .collect()
+    }
+}
+
+/// Extra homes that carry an OpenCode ledger, including dirs that share
+/// a fingerprint with the default login and BYOK-only dirs whose auth
+/// names no Go account (spend folds onto the base card as external
+/// rows). Cards stay one-per-fingerprint; a dir that can't be read or
+/// holds no `opencode*.db` is skipped.
+pub fn extra_ledger_homes() -> Vec<LedgerHome> {
     extra_ledger_homes_from(&data_dir(), extra_data_dirs())
 }
 
-fn extra_ledger_homes_from(
-    default: &Path,
-    extras: Vec<PathBuf>,
-) -> Vec<(String, String, PathBuf)> {
+fn extra_ledger_homes_from(default: &Path, extras: Vec<PathBuf>) -> Vec<LedgerHome> {
     let default_fp = match dir_auth_state(default) {
         DirAuth::Identified(fp) => Some(fp),
         _ => None,
@@ -343,22 +364,39 @@ fn extra_ledger_homes_from(
         if seen_dirs.iter().any(|d| same_dir(d, &dir)) {
             continue;
         }
-        let Some(fp) = dir_identity(&dir) else { continue };
-        if !scoped_id_charset(&fp) {
-            continue;
-        }
         seen_dirs.push(dir.clone());
-        let (id, name) = if default_fp.as_ref() == Some(&fp) {
-            (ID.to_string(), NAME.to_string())
-        } else {
-            let hash8: String = fp.chars().take(8).collect();
-            let name = match dir_label(&dir) {
-                Some(l) => format!("OpenCode — {l}"),
-                None => format!("OpenCode @{hash8}"),
-            };
-            (format!("opencode@{hash8}"), name)
+        let home = match dir_auth_state(&dir) {
+            DirAuth::Identified(fp) => {
+                if !scoped_id_charset(&fp) {
+                    continue;
+                }
+                let (id, name) = if default_fp.as_ref() == Some(&fp) {
+                    (ID.to_string(), NAME.to_string())
+                } else {
+                    let hash8: String = fp.chars().take(8).collect();
+                    let name = match dir_label(&dir) {
+                        Some(l) => format!("OpenCode — {l}"),
+                        None => format!("OpenCode @{hash8}"),
+                    };
+                    (format!("opencode@{hash8}"), name)
+                };
+                LedgerHome { id, name, dir, external_only: false }
+            }
+            // Auth parsed with no Go key (or none present) but ledgers
+            // exist: BYOK-only rows still fold onto the base card.
+            DirAuth::ParsedNoGo | DirAuth::Missing
+                if !opencode_dbs(&dir).is_empty() =>
+            {
+                LedgerHome {
+                    id: ID.to_string(),
+                    name: NAME.to_string(),
+                    dir,
+                    external_only: true,
+                }
+            }
+            _ => continue,
         };
-        out.push((id, name, dir));
+        out.push(home);
     }
     out
 }
@@ -765,8 +803,8 @@ pub struct TokenSplit {
 pub type CostEvent = (f64, f64, f64, String, String, TokenSplit);
 
 /// Every message with cost or tokens, any provider — this is money spent
-/// through OpenCode, used by Total Spend. The provider id lets the spend
-/// engine split gateway providers (AihubMix) into their own slice.
+/// through OpenCode, used by Total Spend. The provider id scopes how a
+/// $0 row is priced; every row stays on the OpenCode card.
 pub fn collect_cost_events() -> Vec<CostEvent> {
     collect_cost_events_in(&data_dir())
 }
@@ -1142,13 +1180,6 @@ fn ledger_row(shape: RowShape, time_created: i64, data: &str) -> Option<MessageR
         .or_else(|| msg.pointer("/time/created"))
         .and_then(Value::as_f64)
         .unwrap_or(time_created as f64);
-    let tokens = ["/tokens/input", "/tokens/output", "/tokens/reasoning"]
-        .iter()
-        .filter_map(|p| msg.pointer(p).and_then(Value::as_f64))
-        .sum::<f64>();
-    if matches!(shape, RowShape::V2Compaction) && cost <= 0.0 && tokens <= 0.0 {
-        return None;
-    }
     let num = |p: &str| msg.pointer(p).and_then(Value::as_f64).unwrap_or(0.0);
     let split = TokenSplit {
         input: num("/tokens/input"),
@@ -1156,6 +1187,13 @@ fn ledger_row(shape: RowShape, time_created: i64, data: &str) -> Option<MessageR
         cache_read: num("/tokens/cache/read"),
         cache_write: num("/tokens/cache/write"),
     };
+    // OpenCode records cache counters separately — they are real tokens
+    // too, so a cache-only row counts (display total and the spend
+    // filter's tokens>0 alike).
+    let tokens = split.input + split.output + split.cache_read + split.cache_write;
+    if matches!(shape, RowShape::V2Compaction) && cost <= 0.0 && tokens <= 0.0 {
+        return None;
+    }
     Some(MessageRow { ts, cost, tokens, provider, model, split })
 }
 
@@ -1666,13 +1704,72 @@ mod tests {
             &default,
             vec![work, copy.clone(), copy, other],
         );
-        let alice: Vec<_> = found.iter().filter(|(id, _, _)| id == "opencode").collect();
+        let alice: Vec<_> = found.iter().filter(|h| h.id == "opencode").collect();
         let bob: Vec<_> = found
             .iter()
-            .filter(|(id, _, _)| id.starts_with("opencode@"))
+            .filter(|h| h.id.starts_with("opencode@"))
             .collect();
         assert_eq!(alice.len(), 2, "two extra homes share the default key");
+        assert!(alice.iter().all(|h| !h.external_only));
         assert_eq!(bob.len(), 1, "one distinct extra login");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A dir with ledgers but no Go identity is BYOK-only: it folds onto
+    /// the base card once, and its `opencode-go` rows — possibly another
+    /// login's history — are excluded, while external-provider rows
+    /// count. A dir whose auth can't be read is still skipped.
+    #[test]
+    fn extra_ledger_homes_adopt_keyless_byok_dirs() {
+        let root = disc_root();
+        let default = root.join("default");
+        let byok = root.join("opencode-byok");
+        let broken = root.join("opencode-broken");
+        write_auth(
+            &default,
+            r#"{"opencode-go":{"type":"api","key":"alice-key"}}"#,
+        );
+        // ParsedNoGo: auth.json exists and parses, holds no Go key.
+        write_auth(
+            &byok,
+            r#"{"openrouter":{"type":"api","key":"or-only"}}"#,
+        );
+        let conn = full_db(&byok.join("opencode.db"), None);
+        let now = chrono::Utc::now().timestamp_millis();
+        add_session_message(
+            &conn, "r1", "assistant", now,
+            &v2_blob("openrouter", "qwen4-max", 0.5, now),
+        );
+        // A Go-routed row from a former login — must not transfer.
+        add_session_message(
+            &conn, "r2", "assistant", now,
+            &v2_blob("opencode-go", "step-5", 3.0, now),
+        );
+        add_session_message(
+            &conn, "r3", "assistant", now,
+            &v2_blob("custom-gw", "my-model", 0.25, now),
+        );
+        drop(conn);
+        // Unreadable: ledgers exist but auth.json won't parse — never
+        // mistake a possibly mid-write credential for a BYOK-only home.
+        write_auth(&broken, "{not-json");
+        drop(make_db(&broken.join("opencode.db"), LEDGER_SCHEMA));
+
+        let found = extra_ledger_homes_from(
+            &default,
+            vec![byok.clone(), byok.clone(), broken],
+        );
+        assert_eq!(found.len(), 1, "duplicate root dedupes; broken auth skipped");
+        let home = &found[0];
+        assert_eq!(home.id, "opencode");
+        assert!(home.external_only);
+
+        // spend_events drops the Go route; openrouter + custom remain.
+        let events = home.spend_events();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.4 != "opencode-go"));
+        let providers: Vec<_> = events.iter().map(|e| e.4.as_str()).collect();
+        assert!(providers.contains(&"openrouter") && providers.contains(&"custom-gw"));
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1821,8 +1918,24 @@ mod tests {
         assert_eq!(m.model, "qwen3.8-flash");
         assert!((m.cost - 0.006022268).abs() < 1e-9);
         assert_eq!(m.ts, 1792158269508.0, "time.completed wins over created");
-        // tokens = input+output+reasoning; cache read/write never counted.
-        assert_eq!(m.tokens, 6.0 + 5172.0 + 7.0);
+        // tokens = input+output+reasoning+cache read+cache write — the
+        // cache counters OpenCode records separately are real tokens too.
+        assert_eq!(m.tokens, 6.0 + 5172.0 + 7.0 + 211358.0 + 1044.0);
+    }
+
+    #[test]
+    fn v2_cache_only_row_still_counts() {
+        // A row whose whole total is cache read/write parses with a
+        // nonzero token count, so the spend filter keeps it.
+        let data = serde_json::json!({
+            "model": {"id": "k3", "providerID": "opencode-go"},
+            "cost": 0, "time": {"created": 1, "completed": 2},
+            "tokens": {"input": 0, "output": 0,
+                       "cache": {"read": 900, "write": 100}}
+        })
+        .to_string();
+        let m = ledger_row(RowShape::V2Assistant, 1, &data).expect("cache-only row parses");
+        assert_eq!(m.tokens, 1_000.0);
     }
 
     #[test]
