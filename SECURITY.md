@@ -18,7 +18,7 @@ could do with it.
 
 ## Security properties you can verify
 
-All of this is auditable in the source — links go to the exact code.
+All of the app-side properties below are auditable in this repository — links go to the exact code.
 
 - **Tokens never leave their lane.** Each provider's credential is sent
   only to that provider's own API over HTTPS
@@ -39,7 +39,12 @@ All of this is auditable in the source — links go to the exact code.
 - **No analytics SDK, no crash reporter, no event streams.** Pane's
   entire self-reporting surface is two anonymous channels, both
   documented field-by-field in [docs/privacy.md](docs/privacy.md): the
-  update check (country-level install counting, no IPs stored) and an
+  update check (an anonymous GET carrying the version in
+  [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs); the update server's
+  code is not published, so this repository lets you check what the app
+  sends but not what the server keeps — see
+  [docs/privacy.md](docs/privacy.md) for its country-level install
+  counting and no-IP-storage description) and an
   always-on once-a-day usage statistic (random install ID, daily rollups,
   error categories only — one auditable file,
   [`src-tauri/src/telemetry.rs`](src-tauri/src/telemetry.rs)). The full
