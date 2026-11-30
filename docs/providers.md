@@ -242,7 +242,8 @@ guessed dollar amount.
   through Jan 30, 2027, then $2 / $10 / $0.20. SWE-2.1 Ultrafast
   (logged as `swe-2-1-…-lightning`) is $5 / $25 / $0.50 cache read and
   is never part of that offer. The free window is Devin's self-serve
-  offer; enterprise plans pay the discounted rate during it.
+  offer; Pane cannot tell an enterprise plan apart, so enterprise users
+  see the free estimate during it even though Devin charges them.
 
 ## Droid (Factory)
 

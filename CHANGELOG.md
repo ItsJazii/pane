@@ -8,7 +8,9 @@
   switches by itself to $0.50 in / $2.50 out per million tokens, and to
   $2 / $10 after Jan 30, 2027. SWE-2.1 Ultrafast is priced at $5 in /
   $25 out / $0.50 cached input. The prices come from Pane's price feed,
-  so they reach every install without an app update.
+  so installs on 0.5.2 or newer pick them up without an app update.
+  Older releases fetch the upstream supplement instead and would need
+  an update.
 
 ## 0.5.6 — 2026-11-23
 
