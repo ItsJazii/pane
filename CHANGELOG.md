@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.7 — 2026-11-30
 
 ### Added
-- **SWE-2.1 and SWE-2.1 Ultrafast are priced.** Devin's SWE-2.1 shows
+- **SWE-2.1 and SWE-2.1 Ultrafast are priced (#346).** Devin's SWE-2.1 shows
   $0.00 while it is free (through Dec 8, 2026, Pacific time), then
   switches by itself to $0.50 in / $2.50 out per million tokens, and to
   $2 / $10 after Jan 30, 2027. SWE-2.1 Ultrafast is priced at $5 in /
@@ -13,7 +13,7 @@
   an update.
 
 ### Security
-- **Updated two bundled libraries with published advisories.** `url`
+- **Updated two bundled libraries with published advisories (#347).** `url`
   2.5.9 (with `form_urlencoded` 1.2.3) fixes a crash on deeply nested
   `blob:` addresses (RUSTSEC-2026-0592), and `cookie` 0.18.3 fixes
   repeated nonces for private cookies (RUSTSEC-2026-0594). Both come in
@@ -21,6 +21,16 @@
   parses are ones you type into Settings yourself (a One/New API or
   Sub2API site) and ones read from local CLI config files, and Pane
   does not use private cookies.
+
+### Maintenance
+- Removed an unused Tauri plugin and permission, unused frontend
+  exports and a redundant lint exception (#340, #341, #342). No changes
+  to how Pane behaves.
+- Docs: the privacy and security pages now say plainly what this
+  repository can and cannot verify about the update server (#344,
+  #345), the local API page describes the Claude Ultra plan value
+  (#339), and references to the retired Venice provider and the old
+  statistics opt-out are gone (#343).
 
 ## 0.5.6 — 2026-11-23
 
