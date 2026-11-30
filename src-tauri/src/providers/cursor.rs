@@ -535,6 +535,12 @@ async fn attach_grok(s: &mut Snapshot, mut grok: tokio::task::JoinHandle<Option<
     }
 }
 
+/// Plan label from a `membershipType` code. Unified accounts report
+/// `unified_<tier>` ("unified_ultra"); the tier is the plan.
+fn membership_plan(code: &str) -> String {
+    title_case(code.strip_prefix("unified_").unwrap_or(code))
+}
+
 fn title_case(s: &str) -> String {
     s.split_whitespace()
         .map(|w| {
@@ -662,10 +668,18 @@ async fn fetch() -> Result<Snapshot, String> {
     let (plan_info, credit_grants, grok) =
         tokio::join!(plan_req, credits_req, fetch_grok_bot(&token));
 
-    let mut plan = plan_info
-        .ok()
-        .flatten()
-        .and_then(|p| p.get("planName").and_then(Value::as_str).map(title_case))
+    let plan_doc = plan_info.ok().flatten();
+    // `isMerged`: the account is unified under The X Subscription.
+    let is_merged = plan_doc
+        .as_ref()
+        .and_then(|p| p.get("isMerged"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mut plan = plan_doc
+        .as_ref()
+        .and_then(|p| p.pointer("/planInfo/planName").or_else(|| p.get("planName")))
+        .and_then(Value::as_str)
+        .map(title_case)
         .filter(|p| !p.is_empty());
     // Some accounts answer GetPlanInfo without a name — the Stripe
     // membership endpoint still knows ("pro", "ultra", ...).
@@ -684,7 +698,7 @@ async fn fetch() -> Result<Snapshot, String> {
                         plan = v
                             .get("membershipType")
                             .and_then(Value::as_str)
-                            .map(title_case)
+                            .map(membership_plan)
                             .filter(|p| !p.is_empty());
                     }
                 }
@@ -701,6 +715,21 @@ async fn fetch() -> Result<Snapshot, String> {
         (_, Some(e)) => (Some(e as i64), MONTH_MS),
         _ => (None, MONTH_MS),
     };
+
+    if is_merged {
+        let (balance, status) =
+            tokio::join!(connect_post("GetComplatCreditBalance", &token), usage_status(&token));
+        let metrics = unified_metrics(
+            plan_usage,
+            cycle_start.zip(cycle_end),
+            balance.ok().flatten().as_ref(),
+            status.as_ref(),
+        );
+        if metrics.is_empty() {
+            return Err("Grok Build reported no usage for this unified account".into());
+        }
+        return Ok(Snapshot::ok(ID, NAME, plan, metrics));
+    }
 
     let mut metrics = Vec::new();
 
@@ -848,6 +877,95 @@ async fn fetch() -> Result<Snapshot, String> {
 
 /// Cursor's web session cookie is "<user_id>::<jwt>"; the user id is the
 /// part of the JWT `sub` claim after the "auth0|" prefix.
+/// The dashboard's Additional usage card for a unified account — this
+/// month's spend past the weekly pool and its limit. Optional: any
+/// failure just leaves the row off.
+async fn usage_status(token: &str) -> Option<Value> {
+    let (_, cookie) = session_cookie(token)?;
+    let resp = http()
+        .get("https://cursor.com/api/dashboard/v2/usage-status?scope=user")
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Rows for an account unified under The X Subscription (Cursor, X and
+/// Grok merged — `GetPlanInfo.isMerged`). It has one weekly included
+/// pool instead of the two monthly ones, prepaid credits instead of
+/// grants, and "additional usage" instead of on-demand; Grok Bot draws
+/// from the same pool, so it has no row of its own. Shapes and rules
+/// follow upstream OpenUsage (robinebers/openusage#1693).
+///
+/// - **Weekly**: `planUsage.totalPercentUsed`, in the cycle the usage
+///   call reports (the weekly window on these accounts).
+/// - **Credits**: `GetComplatCreditBalance.usdRemainingCents`, when any
+///   is left (Connect JSON omits a zero balance).
+/// - **On-demand**: `usage-status.monthlyUsage` — against `limitCents`
+///   when there is one, the bare amount when there is none; off when
+///   the vendor says so or the limit is $0.
+fn unified_metrics(
+    plan_usage: &Value,
+    cycle: Option<(f64, f64)>,
+    credit_balance: Option<&Value>,
+    usage_status: Option<&Value>,
+) -> Vec<Metric> {
+    const WEEK_MS: i64 = 7 * 24 * 3_600_000;
+    let mut metrics = Vec::new();
+    if let Some(used) = num(plan_usage.get("totalPercentUsed"))
+        .or_else(|| num(plan_usage.get("autoPercentUsed")))
+    {
+        let (resets_at, period_ms) = match cycle {
+            Some((s, e)) if e > s => (Some(e as i64), (e - s) as i64),
+            Some((_, e)) => (Some(e as i64), WEEK_MS),
+            None => (None, WEEK_MS),
+        };
+        metrics.push(
+            Metric::progress("Weekly", used.clamp(0.0, 100.0), None)
+                .with_reset(resets_at, Some(period_ms)),
+        );
+    }
+    if let Some(left) = credit_balance
+        .and_then(|b| num(b.get("usdRemainingCents")))
+        .filter(|c| *c > 0.0)
+    {
+        metrics.push(Metric::text("Credits", dollars(left)));
+    }
+    let monthly = usage_status
+        .filter(|s| s.get("availability").and_then(Value::as_str).unwrap_or("available") == "available")
+        .and_then(|s| s.get("monthlyUsage"))
+        .filter(|m| m.get("additionalUsageOff").and_then(Value::as_bool) != Some(true));
+    if let Some(m) = monthly {
+        let used = num(m.get("usedCents")).unwrap_or(0.0).max(0.0);
+        match num(m.get("limitCents")) {
+            Some(limit) if limit > 0.0 => {
+                let resets_at = iso_ms(m.get("resetsAt"));
+                let period_ms = match (iso_ms(m.get("periodStart")), resets_at) {
+                    (Some(s), Some(r)) if r > s => r - s,
+                    _ => 30 * 24 * 3_600_000,
+                };
+                metrics.push(
+                    Metric::progress(
+                        "On-demand",
+                        (used / limit * 100.0).clamp(0.0, 100.0),
+                        Some(format!("{} / {}", dollars(used), dollars(limit))),
+                    )
+                    .with_reset(resets_at, Some(period_ms)),
+                );
+            }
+            // A $0 limit is the vendor's "off".
+            Some(_) => {}
+            None if used > 0.0 => metrics.push(Metric::text("On-demand", dollars(used))),
+            None => {}
+        }
+    }
+    metrics
+}
+
 fn session_cookie(token: &str) -> Option<(String, String)> {
     let sub = jwt_sub(token)?;
     let user_id = sub.split('|').next_back().unwrap_or(&sub).to_string();
@@ -910,7 +1028,7 @@ fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
     let plan = doc
         .get("membershipType")
         .and_then(Value::as_str)
-        .map(title_case)
+        .map(membership_plan)
         .filter(|p| !p.is_empty());
     let limit_type = doc
         .get("limitType")
@@ -1072,7 +1190,7 @@ async fn legacy_fetch(token: &str) -> Result<Snapshot, String> {
                 plan = v
                     .get("membershipType")
                     .and_then(Value::as_str)
-                    .map(title_case);
+                    .map(membership_plan);
             }
         }
     }
@@ -1515,5 +1633,86 @@ mod sealed_login_tests {
         foreign[2] = b'9';
         assert!(open_safe_storage(&key, &foreign).is_err());
         assert!(open_safe_storage(&key, b"v10short").is_err());
+    }
+}
+
+#[cfg(test)]
+mod unified_account_tests {
+    use super::{membership_plan, unified_metrics};
+    use serde_json::json;
+
+    // Shapes from upstream OpenUsage's CursorUnifiedAccountTests
+    // (robinebers/openusage#1693).
+    fn plan_usage() -> serde_json::Value {
+        json!({ "autoPercentUsed": 0.1083130246412131, "bonusTooltip": "x", "totalPercentUsed": 0.1083130246412131 })
+    }
+    const CYCLE: Option<(f64, f64)> = Some((1_794_728_276_119.0, 1_795_333_076_119.0));
+
+    fn status(monthly: serde_json::Value) -> serde_json::Value {
+        let mut m = monthly;
+        m["periodStart"] = json!("2026-11-01T00:00:00.000Z");
+        m["resetsAt"] = json!("2026-12-01T00:00:00.000Z");
+        json!({ "availability": "available", "monthlyUsage": m })
+    }
+
+    #[test]
+    fn one_weekly_pool_with_credits_and_no_cap() {
+        let balance = json!({ "cursorCreditPendingCents": "0", "usdRemainingCents": "581149" });
+        let status = status(json!({ "additionalUsageOff": false, "limitCents": null, "usedCents": 0 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, Some(&balance), Some(&status));
+        let labels: Vec<&str> = rows.iter().map(|m| m.label.as_str()).collect();
+        // Nothing spent past the pool and no limit: no On-demand row.
+        assert_eq!(labels, ["Weekly", "Credits"]);
+        assert!((rows[0].used_percent.unwrap() - 0.1083).abs() < 0.0001);
+        assert_eq!(rows[0].resets_at, Some(1_795_333_076_119));
+        assert_eq!(rows[0].period_ms, Some(7 * 24 * 3_600_000));
+        assert_eq!(rows[1].value.as_deref(), Some("$5811"));
+    }
+
+    #[test]
+    fn additional_usage_against_a_monthly_limit() {
+        let status = status(json!({ "additionalUsageOff": false, "limitCents": 10000, "usedCents": 2500 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, Some(&json!({})), Some(&status));
+        let labels: Vec<&str> = rows.iter().map(|m| m.label.as_str()).collect();
+        // Connect JSON omits a zero balance: no Credits row.
+        assert_eq!(labels, ["Weekly", "On-demand"]);
+        let od = &rows[1];
+        assert_eq!(od.used_percent, Some(25.0));
+        assert_eq!(od.detail.as_deref(), Some("$25.00 / $100"));
+        assert_eq!(od.period_ms, Some(30 * 24 * 3_600_000));
+        assert!(od.resets_at.is_some());
+    }
+
+    #[test]
+    fn additional_usage_without_a_limit_shows_what_was_spent() {
+        let status = status(json!({ "limitCents": null, "usedCents": 1234 }));
+        let rows = unified_metrics(&plan_usage(), CYCLE, None, Some(&status));
+        assert_eq!(rows[1].label, "On-demand");
+        assert_eq!((rows[1].kind.as_str(), rows[1].value.as_deref()), ("text", Some("$12.34")));
+    }
+
+    #[test]
+    fn additional_usage_that_is_off_has_no_row() {
+        for monthly in [
+            json!({ "additionalUsageOff": true, "limitCents": null, "usedCents": 500 }),
+            json!({ "limitCents": 0, "usedCents": 0 }),
+        ] {
+            let rows = unified_metrics(&plan_usage(), CYCLE, None, Some(&status(monthly.clone())));
+            assert_eq!(rows.len(), 1, "{monthly}");
+        }
+        let mut unavailable = status(json!({ "limitCents": 10000, "usedCents": 2500 }));
+        unavailable["availability"] = json!("unavailable");
+        assert_eq!(unified_metrics(&plan_usage(), CYCLE, None, Some(&unavailable)).len(), 1);
+        // The optional calls failing leaves the pool bar alone.
+        assert_eq!(unified_metrics(&plan_usage(), CYCLE, None, None).len(), 1);
+        // No percent at all: nothing to show.
+        assert!(unified_metrics(&json!({}), CYCLE, None, None).is_empty());
+    }
+
+    #[test]
+    fn unified_membership_codes_read_as_the_tier() {
+        assert_eq!(membership_plan("unified_ultra"), "Ultra");
+        assert_eq!(membership_plan("pro"), "Pro");
+        assert_eq!(membership_plan("free"), "Free");
     }
 }

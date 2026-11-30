@@ -1873,6 +1873,9 @@ fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
             // monthly pools are not where this user's usage is counted,
             // so an untouched one stays off the card.
             let free_desktop = desktop.plan.as_deref().is_some_and(is_free_plan);
+            let desktop_labels: Vec<String> =
+                desktop.metrics.iter().map(|m| m.label.clone()).collect();
+            let desktop_has = |label: &str| desktop_labels.iter().any(|l| l == label);
             for m in desktop.metrics {
                 let idle_free_pool = free_desktop
                     && matches!(m.label.as_str(), "First-party Models" | "Other Models")
@@ -1881,7 +1884,19 @@ fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
                     grok.metrics.push(m);
                 }
             }
-            grok.plan = merged_grok_plan(grok.plan.take(), desktop.plan);
+            // A unified account (the desktop source reports the weekly
+            // pool itself) is one subscription: its plan name is the
+            // plan, and its monthly additional-usage row replaces the
+            // Grok side's bare cap badge.
+            let unified = desktop_has("Weekly");
+            if desktop_has("On-demand") {
+                grok.metrics.retain(|m| m.label != "Extra usage");
+            }
+            grok.plan = if unified {
+                desktop.plan.or(grok.plan.take())
+            } else {
+                merged_grok_plan(grok.plan.take(), desktop.plan)
+            };
             grok.stale |= desktop.stale;
             grok.attempt_failed |= desktop.attempt_failed;
             if grok.warning.is_none() {
@@ -6141,6 +6156,31 @@ mod grok_card_tests {
         let mut all = vec![Snapshot::no_credentials("grok", "Grok", "x"), free(0.0, 0.0)];
         fold_cursor_into_grok(&mut all);
         assert_eq!(labels(&all[0]), ["First-party Models", "Other Models", "Credits"]);
+    }
+
+    #[test]
+    fn a_unified_account_is_one_pool_and_one_plan() {
+        // Unified under The X Subscription: both sign-ins report the same
+        // weekly pool. The desktop source adds only what the Grok side
+        // lacks, and its plan name is the plan.
+        let mut cli = grok_ok();
+        cli.plan = Some("XUltra".into());
+        let desktop = Snapshot::ok(
+            "cursor",
+            "Grok Build",
+            Some("Ultra".into()),
+            vec![
+                Metric::progress("Weekly", 11.0, None),
+                Metric::text("Credits", "$5811".into()),
+                Metric::progress("On-demand", 25.0, Some("$25.00 / $100.00".into())),
+            ],
+        );
+        let mut all = vec![cli, desktop];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Credits", "On-demand"]);
+        assert_eq!(all[0].metrics[0].used_percent, Some(12.0));
+        assert_eq!(all[0].plan.as_deref(), Some("Ultra"));
     }
 
     #[test]

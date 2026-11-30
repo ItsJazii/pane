@@ -198,7 +198,9 @@ the Grok CLI, or only the desktop app, still gets the card.
   for other period types); a **Used by** text row behind Show more that
   splits that pool by product from `config.productUsage` ("Grok Build
   9% · Grok Chat 3%", only products that used some); pay-as-you-go cap
-  badge; remaining reset credits; local spend from `~\.grok\logs\`.
+  badge in dollars (`onDemandCap.val` is cents); **Credits** when
+  prepaid credit is left (`prepaidBalance.val`, read as the same cents);
+  remaining reset credits; local spend from `~\.grok\logs\`.
 
 **The Grok Build desktop app** (formerly Cursor)
 
@@ -257,10 +259,20 @@ the Grok CLI, or only the desktop app, still gets the card.
 - One switch in Customize turns the whole card, and both sources' network
   calls, on or off. A saved Cursor card (position, row order, hidden
   rows, stars, tray pin) carries over to the Grok card on first launch.
-- Not verified yet: accounts already unified under The X Subscription.
-  Pane has only been run against separate Grok and Grok Build accounts;
-  a unified account should report one shared pool through the Grok
-  account rows.
+- **Accounts unified under The X Subscription** (Cursor, X and Grok
+  merged — the desktop app's `GetPlanInfo` says `isMerged`): the desktop
+  source reports the one weekly pool as **Weekly**
+  (`planUsage.totalPercentUsed`), prepaid **Credits**
+  (`GetComplatCreditBalance.usdRemainingCents`, when any is left) and
+  **On-demand** — this month's additional usage from
+  `cursor.com/api/dashboard/v2/usage-status` (`monthlyUsage`), against
+  its limit when there is one, hidden when it is off or the limit is
+  $0. It shows no First-party Models, Other Models or Grok Bot rows:
+  those all draw from the same pool. Next to a Grok sign-in the pool
+  bar appears once, the plan is the unified plan's name, and On-demand
+  replaces the Grok side's cap badge. These shapes and rules follow
+  upstream OpenUsage (robinebers/openusage#1693); Pane itself has only
+  been run against separate Grok and Grok Build accounts so far.
 
 ## Devin (Devin CLI)
 

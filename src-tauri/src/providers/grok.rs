@@ -276,8 +276,16 @@ async fn fetch() -> Result<Snapshot, String> {
         .unwrap_or(0.0);
     metrics.push(Metric::text(
         "Extra usage",
-        if cap > 0.0 { format!("{cap:.0} cap") } else { "Disabled".to_string() },
+        if cap > 0.0 { format!("{} cap", cents_as_dollars(cap)) } else { "Disabled".to_string() },
     ));
+    // Prepaid credit (top-ups) left on the account, in the same cents.
+    if let Some(left) = billing
+        .pointer("/config/prepaidBalance/val")
+        .and_then(Value::as_f64)
+        .filter(|c| *c > 0.0)
+    {
+        metrics.push(Metric::text("Credits", cents_as_dollars(left)));
+    }
     metrics.extend(product_split_metric(&billing));
     match resets_result {
         Ok(credits) => metrics.extend(credits),
@@ -365,6 +373,17 @@ fn current_period_window(billing: &Value) -> (Option<i64>, Option<i64>) {
         _ => None,
     };
     (end, period_ms)
+}
+
+/// xAI reports money in cents (`onDemandCap.val: 2500` is a $25 cap —
+/// upstream OpenUsage #1657). Whole dollars drop the decimals.
+fn cents_as_dollars(cents: f64) -> String {
+    let dollars = cents / 100.0;
+    if (dollars - dollars.round()).abs() < 0.005 {
+        format!("${dollars:.0}")
+    } else {
+        format!("${dollars:.2}")
+    }
 }
 
 /// The subscription pool's row is named for its window — "Weekly" on
@@ -753,6 +772,14 @@ mod tests {
         billing["config"]["productUsage"] =
             serde_json::json!([{ "product": "GrokBuild" }, { "product": "GrokChat" }]);
         assert!(product_split_metric(&billing).is_none());
+    }
+
+    #[test]
+    fn money_arrives_in_cents() {
+        assert_eq!(cents_as_dollars(2500.0), "$25");
+        assert_eq!(cents_as_dollars(2550.0), "$25.50");
+        assert_eq!(cents_as_dollars(5.0), "$0.05");
+        assert_eq!(cents_as_dollars(581_149.0), "$5811.49");
     }
 
     #[test]

@@ -19,9 +19,17 @@
   9% · Grok Chat 3%").
 - On a Grok subscription, the free Grok Build desktop plan's two
   monthly pools stay off the card while they are untouched.
+- **Accounts unified under The X Subscription are read as one pool.**
+  A merged Cursor, X and Grok account shows a single Weekly bar, its
+  prepaid Credits and this month's On-demand (additional) usage, with
+  no separate model-pool or Grok Bot bars. This follows how upstream
+  OpenUsage reads these accounts; it has not been run against a real
+  unified account in Pane yet.
 - Links on the card go to the new dashboard at grok.com/dashboard.
 
 ### Fixed
+- **Grok's Extra usage cap is in dollars.** It showed the cents xAI
+  reports ("2500 cap"); it now reads "$25 cap".
 - **Grok Build desktop usage loads again.** The renamed app (Cursor
   3.32 and later) encrypts its saved sign-in on disk, so Pane showed
   "session expired" and lost the plan bars and that account's spend.
