@@ -17,8 +17,10 @@
   2.5.9 (with `form_urlencoded` 1.2.3) fixes a crash on deeply nested
   `blob:` addresses (RUSTSEC-2026-0592), and `cookie` 0.18.3 fixes
   repeated nonces for private cookies (RUSTSEC-2026-0594). Both come in
-  through Tauri. Pane only parses addresses it sets itself and does not
-  use private cookies, so neither was reachable in practice.
+  through Tauri. Exposure was low: the only outside addresses Pane
+  parses are ones you type into Settings yourself (a One/New API or
+  Sub2API site) and ones read from local CLI config files, and Pane
+  does not use private cookies.
 
 ## 0.5.6 — 2026-11-23
 
