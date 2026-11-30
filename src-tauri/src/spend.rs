@@ -23,21 +23,27 @@ use crate::providers;
 
 pub const TREND_DAYS: usize = 30;
 
-/// id → month-to-date USD from the last completed scan. `None` until the
-/// first scan finishes so a consumer can tell "not computed yet" from a
-/// provider that genuinely spent nothing.
-static MONTH_COST: OnceLock<Mutex<Option<HashMap<String, f64>>>> = OnceLock::new();
+/// Month-to-date USD of rows on an identified Step Plan route (provider
+/// `stepfun-step-plan` / `stepfun-ai-step-plan` on a pi/Step Code or
+/// OpenCode ledger row) from the last completed scan. `None` until the
+/// first scan finishes so the card can tell "not computed yet" from a
+/// genuinely quiet month. Deliberately narrower than the StepFun card's
+/// own `month_cost`: Step Code is the StepFun host app, so its card
+/// counts every route it drove, while the estimate only trusts rows
+/// whose logged provider names the plan route — `step`/`stepfun*`
+/// (vendor and PAYG routes), inferred `step-*` model names and other
+/// gateways are kept out rather than guessed.
+static STEP_PLAN_MONTH: OnceLock<Mutex<Option<f64>>> = OnceLock::new();
 
-/// Month-to-date local USD for a provider, from the last completed scan.
-/// `None` before the first scan; `Some(0.0)` for an id the scan didn't
-/// produce; `Some(cost)` otherwise.
-pub fn month_to_date_cost(id: &str) -> Option<f64> {
-    MONTH_COST
+/// Month-to-date USD the scan could attribute to Step Plan billing.
+/// `None` before the first scan; `Some(usd)` after — an estimate for
+/// the plan card's Credits row, never billed quota and never added to
+/// the Total Spend donut.
+pub fn step_plan_month_cost() -> Option<f64> {
+    *STEP_PLAN_MONTH
         .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()?
-        .as_ref()
-        .map(|m| m.get(id).copied().unwrap_or(0.0))
 }
 
 #[derive(Serialize, Clone)]
@@ -70,9 +76,11 @@ pub struct ProviderSpend {
     /// under-report and the ⚠ says so.
     pub unpriced: u64,
     pub unpriced_models: Vec<String>,
-    /// USD spent since the 1st of the current local calendar month.
-    /// StepFun's Step Plan bills a monthly Credit pool with no quota API,
-    /// so the card estimates Credits from this number.
+    /// USD this source logged since the 1st of the current local calendar
+    /// month — the app's own spend regardless of which vendor billed it.
+    /// StepFun's Step Plan Credits estimate reads the narrower
+    /// `step_plan_month_cost` instead: the card's month total includes
+    /// Step Code traffic billed by other providers.
     pub month_cost: f64,
     /// True when part of these dollars comes from an aggregated export
     /// (the Grok Build desktop usage CSV) rather than per-request logs —
@@ -159,9 +167,9 @@ struct FileData {
     days: DayMap,
     /// (UTC hour index, bounded model key) → (cost, tokens) for events in
     /// the last HOURS_WINDOW days. The model half of the key is what lets
-    /// the split helpers (split_models / take_tagged / split_kimi_routed)
-    /// move hourly rows between cards together with their day rows — an
-    /// hour bucket without it could not follow a routed row. Consumers
+    /// take_tagged move Pi's hourly rows to their card together with the
+    /// day rows, and lets build_spend keep foreign models out of the
+    /// quota-capacity estimate (capacity_model). Consumers
     /// (window_totals) collapse the model dimension back out.
     hours: HashMap<(i64, String), (f64, f64)>,
     unpriced: HashMap<String, u64>,
@@ -201,13 +209,13 @@ impl FileData {
 }
 
 /// The overflow bucket keeps Pi's routing prefix: take_tagged can only
-/// claim keys that still start with `{card}\u{1}`, so folding a tagged
+/// claim keys that still start with `{tag}\u{1}`, so folding a tagged
 /// name into the bare overflow key would strand that usage between cards.
-/// Pi's card set is fixed (`claude`, `codex`, `aihubmix`, `stepfun` —
-/// see pi_line), so this adds at most one bounded key per card.
+/// The tag set is fixed (PI_TAGS — see pi_line), so this adds at most
+/// one bounded key per tag.
 fn overflow_key(model: &str) -> String {
-    for card in ["claude", "codex", "aihubmix", "stepfun"] {
-        let prefix = format!("{card}{PI_SEP}");
+    for tag in PI_TAGS {
+        let prefix = format!("{tag}{PI_SEP}");
         if model.starts_with(&prefix) {
             return format!("{prefix}{OVERFLOW_MODEL_KEY}");
         }
@@ -392,7 +400,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 6; // bump on cache format *or* parser-logic changes
+const PERSIST_VERSION: u32 = 7; // bump on cache format *or* parser-logic changes
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -775,15 +783,58 @@ fn publish_test_hours(map: HashMap<String, HashMap<i64, (f64, f64)>>, started_ms
     }
 }
 
+/// The local-calendar month build_spend's month_cost and the Step Plan
+/// estimate both count: [first of this month, today] as day numbers since
+/// CE. Day numbers are days since CE, so the first of the month is the
+/// month-to-date floor.
+fn current_month_days() -> (i32, i32) {
+    let date = Local::now().date_naive();
+    (
+        date.with_day(1).unwrap().num_days_from_ce(),
+        date.num_days_from_ce(),
+    )
+}
+
+/// Month-bounded USD a FileData holds, on the same day bounds
+/// build_spend uses for `month_cost`.
+fn month_cost_of(data: &FileData) -> f64 {
+    let (start, today) = current_month_days();
+    data.days
+        .iter()
+        .filter(|((day, _), _)| *day >= start && *day <= today)
+        .map(|(_, (cost, _))| *cost)
+        .sum()
+}
+
+/// Whether this card's model belongs in the quota-capacity estimate that
+/// window_totals feeds (capacity.rs — only Claude and Codex have such a
+/// quota). For those two families a model has to look first-party —
+/// clearly foreign models are excluded, though model names alone cannot
+/// distinguish same-model BYOK, so this stays a conservative estimate
+/// of the account's own traffic, never proof of billing. Days, the
+/// persisted file caches and the trend keep every model; only these
+/// staged hourly totals are filtered. Other card families have no
+/// quota estimate and always pass.
+fn capacity_model(id: &str, model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    match id.split('@').next().unwrap_or(id) {
+        // Anthropic's own API spellings only — Bedrock's
+        // `anthropic.claude-*` names are a different vendor's account.
+        "claude" => m.starts_with("claude-") || m.starts_with("anthropic/claude-"),
+        "codex" => {
+            let m = m.strip_prefix("openai/").unwrap_or(m.as_str());
+            m.starts_with("gpt-")
+                || m.starts_with("codex-")
+                || m == "o1" || m == "o3" || m == "o4"
+                || m.starts_with("o1-") || m.starts_with("o3-") || m.starts_with("o4-")
+        }
+        _ => true,
+    }
+}
+
 fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -> ProviderSpend {
     let id = id.into();
-    let today = Local::now().date_naive().num_days_from_ce();
-    // Day numbers are days since CE, so the local month's first day is the
-    // month-to-date floor.
-    let month_start = Local::now()
-        .date_naive()
-        .with_day(1)
-        .map(|d| d.num_days_from_ce());
+    let (month_start, today) = current_month_days();
     let mut unpriced_models: Vec<String> = data.unpriced.keys().cloned().collect();
     unpriced_models.sort();
     unpriced_models.truncate(5);
@@ -793,7 +844,10 @@ fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -
     // by a fallback evaluated alongside it on the collect thread.
     if !data.days.is_empty() || !data.hours.is_empty() || !data.unpriced.is_empty() {
         let mut by_hour: HashMap<i64, (f64, f64)> = HashMap::new();
-        for ((hour, _), (cost, tokens)) in &data.hours {
+        for ((hour, model), (cost, tokens)) in &data.hours {
+            if !capacity_model(&id, model) {
+                continue;
+            }
             let e = by_hour.entry(*hour).or_insert((0.0, 0.0));
             e.0 += cost;
             e.1 += tokens;
@@ -835,7 +889,7 @@ fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -
         }
         // Month-to-date means up to today — a clock-skewed or synthetic
         // row dated in the future must not inflate the month total.
-        if month_start.is_some_and(|m| day >= m && day <= today) {
+        if day >= month_start && day <= today {
             sp.month_cost += cost;
         }
         if day > today - TREND_DAYS as i32 {
@@ -1759,8 +1813,8 @@ fn claude_cost(model: &str, t: &ClaudeTokens, ts: DateTime<Utc>) -> Option<f64> 
     // `deepseek-flash` is AIHubMix's own alias, and bare `hy4` is
     // Tencent's model on the same endpoint, so price them on the
     // gateway card (a V4.1 Flash spelling via DeepSeek's own endpoint
-    // reads ~3% high). split_aihubmix_routed moves the rows when an
-    // AihubMix key exists.
+    // reads ~3% high). The row itself stays on the Claude card — the
+    // route only picks the price.
     let price_key = pricing::aihubmix_scoped(model).unwrap_or_else(|| model.to_string());
     let price = probe_lookup(&price_key).or_else(|| {
         claude_price(model).map(|(i, o, cr, cw)| pricing::Price::flat(i, o, cr, cw))
@@ -1789,8 +1843,8 @@ fn claude_priced(
 
 /// A Claude Code row no source can price, whose model AIHubMix lists:
 /// the gateway's own card, named `aihubmix/<id>` so the breakdown shows
-/// where the price came from and split_aihubmix_routed can move it to
-/// the AihubMix card once a key exists. Claude Code logs don't record
+/// where the price came from — the row still lands on the Claude card.
+/// Claude Code logs don't record
 /// the endpoint, so this only covers ids Anthropic's own API can't
 /// serve: anything naming Claude may be a native session and stays
 /// unpriced until an authoritative price arrives.
@@ -1930,134 +1984,26 @@ fn claude_line(st: &mut ClaudeFileState, line: &str, data: &mut FileData) {
     }
 }
 
-/// Move every event whose model starts with `prefix` out of `data` into a
-/// new FileData (unpriced tallies included). Used to re-route usage that a
-/// CLI logged on another vendor's behalf.
-/// Prefix match is case-insensitive: gateways spell the same family both
-/// ways ("qwen3.8-max", "Qwen/Qwen3-235B") and a case miss would leave
-/// rows on the wrong card.
-fn split_models(data: &mut FileData, prefix: &str) -> FileData {
-    let prefix = prefix.to_ascii_lowercase();
-    split_models_by(data, |m| m.to_ascii_lowercase().starts_with(&prefix))
-}
-
-/// StepFun model slugs as the CLIs log them: bare `step-*`, or the
-/// gateway-prefixed `stepfun/step-*` spelling `builtin_price` already
-/// accepts. Routing matches on this; the logged string is kept as-is.
 /// A StepFun model slug, bare or `stepfun/` gateway-prefixed: the
 /// `step-…` flagship/vision/audio family and the token-billed
 /// `stepaudio-…` chat family. Explicit prefixes only — a slug that
-/// merely starts with "step" (`stepwise-…`) is not StepFun.
+/// merely starts with "step" (`stepwise-…`) is not StepFun. Used for
+/// price policy and as a weak hint for generic pi rows (pi_line's
+/// `step-model` tag — a guess, never identified plan billing).
 fn is_stepfun_model(m: &str) -> bool {
     let m = m.to_ascii_lowercase();
     let m = m.strip_prefix("stepfun/").unwrap_or(&m);
     m.starts_with("step-") || m.starts_with("stepaudio-")
 }
 
-/// Claude Code rows that AIHubMix billed. Qwen slugs (and AIHubMix's own
-/// `coding-qwen…` Token Plan SKUs) mean the session ran against
-/// AIHubMix's Anthropic-compatible endpoint — always routed (that
-/// endpoint is the only way qwen slugs reach these logs). DeepSeek,
-/// Gemini and Hy4 rows move only when AIHubMix is actually configured:
-/// without a key the AihubMix card doesn't exist, and DeepSeek and
-/// Tencent have their own endpoints, so those rows would be wrongly
-/// moved and stay on Claude. Matching is by the last segment (gateways
-/// prefix slugs), case-insensitive.
-fn split_aihubmix_routed(all: &mut FileData, aihubmix_configured: bool) -> FileData {
-    split_models_by(all, |m| {
-        let seg = m
-            .rsplit(['/', '\u{1}'])
-            .next()
-            .unwrap_or(m)
-            .to_ascii_lowercase();
-        let lower = m.to_ascii_lowercase();
-        // `aihubmix/<id>`: logged that way, or priced on AIHubMix's own
-        // catalog because nothing else knew the model.
-        let gateway_named = lower.starts_with("aihubmix/") || lower.starts_with("aihubmix\u{1}");
-        if lower.starts_with("qwen")
-            || seg.starts_with("coding-qwen")
-            || (gateway_named && seg.starts_with("qwen"))
-        {
-            return true;
-        }
-        if !aihubmix_configured {
-            return false;
-        }
-        gateway_named
-            || seg.starts_with("deepseek")
-            || seg.starts_with("gemini")
-            || pricing::aihubmix_hy4_route(m)
-    })
-}
-
-fn split_models_by(data: &mut FileData, matches: impl Fn(&str) -> bool) -> FileData {
-    let mut out = FileData::default();
-    data.days.retain(|(day, model), v| {
-        if matches(model) {
-            out.days.insert((*day, model.clone()), *v);
-            false
-        } else {
-            true
-        }
-    });
-    data.hours.retain(|(hour, model), v| {
-        if matches(model) {
-            out.hours.insert((*hour, model.clone()), *v);
-            false
-        } else {
-            true
-        }
-    });
-    let moved: Vec<String> =
-        data.unpriced.keys().filter(|m| matches(m)).cloned().collect();
-    for m in moved {
-        if let Some(c) = data.unpriced.remove(&m) {
-            out.unpriced.insert(m, c);
-        }
-    }
-    out
-}
-
-/// Peel the vendor prefixes Kimi usage arrives under, so rows routed from
-/// other CLIs merge with the Kimi CLI's own spellings ("kimi-oauth/k3" and
-/// "k3" are the same model on the same bill).
-fn strip_kimi_prefix(model: &str) -> String {
-    let lower = model.to_ascii_lowercase();
-    ["moonshot-ai/", "moonshotai/", "kimi-code/", "kimi-oauth/", "moonshot/"]
-        .iter()
-        .find(|p| lower.starts_with(**p))
-        .map(|p| model[p.len()..].to_string())
-        .unwrap_or_else(|| model.to_string())
-}
-
-/// Kimi/Moonshot models logged by another CLI — Codex driven through a
-/// router against the Kimi OAuth plan ("kimi-oauth/k3"), or a session
-/// pointed at Moonshot's API ("moonshot-ai/kimi-k3"). Moonshot bills those
-/// turns, not the CLI's own subscription, so the rows move to the
-/// Kimi/Moonshot card with their vendor prefixes peeled.
-fn split_kimi_routed(all: &mut FileData) -> FileData {
-    let mut moved = FileData::default();
-    for prefix in ["kimi", "moonshot"] {
-        merge_data(&mut moved, split_models(all, prefix));
-    }
-    let mut out = FileData::default();
-    for ((day, model), (cost, tokens)) in moved.days {
-        let entry = out.days.entry((day, strip_kimi_prefix(&model))).or_insert((0.0, 0.0));
-        entry.0 += cost;
-        entry.1 += tokens;
-    }
-    for ((hour, model), (cost, tokens)) in moved.hours {
-        let entry = out
-            .hours
-            .entry((hour, strip_kimi_prefix(&model)))
-            .or_insert((0.0, 0.0));
-        entry.0 += cost;
-        entry.1 += tokens;
-    }
-    for (model, count) in moved.unpriced {
-        *out.unpriced.entry(strip_kimi_prefix(&model)).or_insert(0) += count;
-    }
-    out
+/// A logged provider that names the Step Plan subscription route
+/// itself — `stepfun-step-plan` / `stepfun-ai-step-plan`. Plain
+/// `stepfun`/`stepfun-ai` are pay-as-you-go routes and `step`/
+/// `stepfun-cn` are only vendor names: none of them says which plan
+/// paid, so only these two ids feed the Plan Credits estimate.
+fn explicit_step_plan(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case("stepfun-step-plan")
+        || provider.eq_ignore_ascii_case("stepfun-ai-step-plan")
 }
 
 /// Claude Code writes one JSONL per session under <CLAUDE_CONFIG_DIR>/
@@ -2068,9 +2014,10 @@ fn split_kimi_routed(all: &mut FileData) -> FileData {
 /// Claude Code can also run against MiniMax's or AIHubMix's
 /// Anthropic-compatible endpoints (ANTHROPIC_BASE_URL); those sessions
 /// log MiniMax and qwen/deepseek/gemini/hy4 models into the same files.
-/// That usage is split out and returned separately — it belongs on the
-/// MiniMax and AihubMix cards, not Claude's.
-fn claude(extra: FileData) -> (ProviderSpend, FileData, FileData, FileData, FileData) {
+/// Every model used in the app stays on the app's own card — which
+/// vendor billed a row only changes how it's priced, never where it
+/// lands.
+fn claude(extra: FileData) -> ProviderSpend {
     let root = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".claude"))
@@ -2084,9 +2031,7 @@ fn claude(extra: FileData) -> (ProviderSpend, FileData, FileData, FileData, File
     }
     // Keyless config dirs (API-key sessions against StepFun/MiniMax/…
     // endpoints, e.g. CLAUDE_CONFIG_DIR=~/.claude-step) log the third-party
-    // model slug, so they join before the splits and route by model like
-    // everything else; native Claude rows there (an API key pointed
-    // straight at Anthropic) stay on the Claude card.
+    // model slug; they count on this card the same as native rows.
     for dir in providers::claude::discover_keyless_dirs() {
         let mut files2 = Vec::new();
         recent_jsonl_files(&dir.join("projects"), &mut files2);
@@ -2094,38 +2039,19 @@ fn claude(extra: FileData) -> (ProviderSpend, FileData, FileData, FileData, File
             merge_data(&mut all, claude_file(&file));
         }
     }
-    // Usage from other scanners that belongs on this card (pi sessions)
-    // driving a Claude account) joins before the splits below, so it gets
-    // the same model-based routing as natively-logged rows.
+    // Usage from other scanners that belongs on this card (pi sessions
+    // driving a Claude account) joins here — per-account Claude totals
+    // stay per account, never pooled.
     merge_data(&mut all, extra);
-    let minimax = split_models(&mut all, "MiniMax");
-    // Qwen-family models in Claude Code logs mean the session ran
-    // against AihubMix's Anthropic-compatible endpoint — those dollars
-    // belong on the AihubMix card. DeepSeek/Gemini/Hy4 slugs join them
-    // once an AihubMix key exists (see split_aihubmix_routed).
-    let aihubmix_via_claude =
-        split_aihubmix_routed(&mut all, providers::aihubmix::configured());
-    // Kimi slugs likewise mean Moonshot billed the session (Anthropic-
-    // compatible endpoint or a router) — Kimi's card owns those dollars.
-    let kimi_routed = split_kimi_routed(&mut all);
-    // step-* models mean the session ran against StepFun's Step Plan
-    // Anthropic-compatible endpoint — the StepFun card owns those rows.
-    let stepfun = split_models_by(&mut all, is_stepfun_model);
-    (build_spend("claude", "Claude", all), minimax, aihubmix_via_claude, kimi_routed, stepfun)
+    build_spend("claude", "Claude", all)
 }
 
 /// Spend for each discovered extra Claude account, scanned from that
 /// account's own config dir (each dir keeps its own projects/ logs, so the
-/// scopes never mix). MiniMax/AIHubMix-routed rows split out the same
-/// way the default account's do and are handed back for the caller to
-/// merge into those cards.
-fn claude_extra_accounts() -> (Vec<ProviderSpend>, FileData, FileData, FileData, FileData) {
+/// scopes never mix). Every model in those logs stays on that account's
+/// card, whatever vendor billed it.
+fn claude_extra_accounts() -> Vec<ProviderSpend> {
     let mut spends = Vec::new();
-    let mut minimax_extra = FileData::default();
-    let mut aihubmix_extra = FileData::default();
-    let mut kimi_extra = FileData::default();
-    let mut stepfun_extra = FileData::default();
-    let aihubmix_configured = providers::aihubmix::configured();
     for acct in providers::claude::discover_extra_accounts() {
         let root = acct.dir.join("projects");
         let mut files = Vec::new();
@@ -2134,13 +2060,9 @@ fn claude_extra_accounts() -> (Vec<ProviderSpend>, FileData, FileData, FileData,
         for file in files {
             merge_data(&mut all, claude_file(&file));
         }
-        merge_data(&mut minimax_extra, split_models(&mut all, "MiniMax"));
-        merge_data(&mut aihubmix_extra, split_aihubmix_routed(&mut all, aihubmix_configured));
-        merge_data(&mut kimi_extra, split_kimi_routed(&mut all));
-        merge_data(&mut stepfun_extra, split_models_by(&mut all, is_stepfun_model));
         spends.push(build_spend(acct.id, acct.name, all));
     }
-    (spends, minimax_extra, aihubmix_extra, kimi_extra, stepfun_extra)
+    spends
 }
 
 /// One Claude session file. A restored checkpoint skips the 1 MB
@@ -2164,11 +2086,11 @@ fn claude_file(file: &Path) -> FileData {
     data
 }
 
-/// MiniMax spend: the Agent CLI's local token_usage store (its own cost_usd
-/// preferred, catalog-priced otherwise) plus whatever Claude Code logged
-/// while pointed at MiniMax's endpoint (passed in from the Claude scan).
-fn minimax(extra: FileData) -> ProviderSpend {
-    let mut data = extra;
+/// MiniMax spend: the Agent CLI's own local token_usage store (its
+/// cost_usd preferred, catalog-priced otherwise). Rows Claude Code or
+/// other apps logged against MiniMax endpoints stay on their own cards.
+fn minimax() -> ProviderSpend {
+    let mut data = FileData::default();
     for ev in providers::minimax::collect_usage_events() {
         let Some(ts) = DateTime::from_timestamp_millis(ev.ts_ms) else { continue };
         let tokens = ev.input + ev.output + ev.reasoning + ev.cache_read + ev.cache_write;
@@ -2200,43 +2122,32 @@ fn minimax(extra: FileData) -> ProviderSpend {
     build_spend("minimax", "MiniMax", data)
 }
 
-/// StepFun spend: whatever other CLIs logged against the Step Plan
-/// endpoint (step-* models split out of the Claude/Codex/OpenCode scans
-/// and passed in). StepFun publishes no local usage store of its own.
+/// StepFun spend: Step Code sessions (its own pi fork — every route
+/// driven through the host lands here) plus generic pi rows tagged
+/// `stepfun`/`step-plan`/`step-model`. StepFun publishes no local usage
+/// store of its own; the card's Step Plan Credits estimate reads
+/// `step_plan_month_cost`, which only counts rows on an identified plan
+/// route.
 fn stepfun(extra: FileData) -> ProviderSpend {
     build_spend("stepfun", "StepFun", extra)
 }
 
-/// Which spend slice a Hermes row belongs to. MiniMax- and OpenRouter-routed
-/// sessions join those providers' slices (they already have cards), including
-/// a custom URL pointed at those hosts. Every other route — AihubMix, a
-/// custom OpenAI-compatible URL, Nous API — stays on the Hermes card.
-fn hermes_bucket(billing_provider: &str, billing_base_url: &str) -> (&'static str, &'static str) {
-    providers::hermes::spend_slice(billing_provider, billing_base_url)
-}
-
-/// Hermes spend, grouped per target slice. Rows are cumulative per
-/// (session, model, route) — the app updates them in place while a session
-/// runs — so every refresh rebuilds from the full table instead of
-/// accumulating deltas. The whole session lands on its last-active day.
-fn hermes() -> Vec<(&'static str, &'static str, FileData)> {
-    let mut buckets: Vec<(&'static str, &'static str, FileData)> = Vec::new();
-    for ev in providers::hermes::collect_usage_events() {
+/// Hermes spend, priced per event. Rows are cumulative per
+/// (session, model, route) — the app updates them in place while a
+/// session runs — so every refresh rebuilds from the full table instead
+/// of accumulating deltas. The whole session lands on its last-active
+/// day. Every route lands on the Hermes card — billing route only
+/// scopes pricing.
+fn hermes_priced(events: Vec<providers::hermes::HermesUsage>) -> FileData {
+    let mut data = FileData::default();
+    for ev in events {
         let Some(ts) = DateTime::from_timestamp_millis(ev.ts_ms) else { continue };
         let tokens = ev.input + ev.output + ev.reasoning + ev.cache_read + ev.cache_write;
         if tokens <= 0.0 && ev.cost_usd <= 0.0 {
             continue;
         }
-        let (id, name) = hermes_bucket(&ev.billing_provider, &ev.billing_base_url);
-        let data = match buckets.iter_mut().find(|(bid, _, _)| *bid == id) {
-            Some((_, _, data)) => data,
-            None => {
-                buckets.push((id, name, FileData::default()));
-                &mut buckets.last_mut().unwrap().2
-            }
-        };
         if ev.cost_usd > 0.0 {
-            add_event(data, ts, &ev.model, ev.cost_usd, tokens);
+            add_event(&mut data, ts, &ev.model, ev.cost_usd, tokens);
             continue;
         }
         // The route-scoped slug prices the whole row — dated cards and
@@ -2267,12 +2178,21 @@ fn hermes() -> Vec<(&'static str, &'static str, FileData)> {
                     cache_write_1h: 0.0,
                 };
                 let cost = hermes_cost(&slug, &p, &u, ev.start_ms, ev.ts_ms);
-                add_event(data, ts, &ev.model, cost, tokens);
+                add_event(&mut data, ts, &ev.model, cost, tokens);
             }
-            None => note_unpriced(data, ts, &ev.model, tokens),
+            None => note_unpriced(&mut data, ts, &ev.model, tokens),
         }
     }
-    buckets
+    data
+}
+
+/// Hermes card: all models used in the app, whatever vendor billed them.
+fn hermes() -> ProviderSpend {
+    build_spend(
+        "hermes",
+        "Hermes",
+        hermes_priced(providers::hermes::collect_usage_events()),
+    )
 }
 
 /// Price one Hermes session row on its route-scoped slug. Rows aggregate
@@ -3073,13 +2993,11 @@ fn uuid_in_name(name: &str) -> Option<&str> {
 
 /// Codex spend: card 0 is the default account, then each discovered extra
 /// account (each keeps its own sessions/ logs). Orca-managed homes fold
-/// into the card their login matches. Kimi OAuth / Moonshot turns routed
-/// through Codex bill the Kimi plan, not the ChatGPT subscription, and
-/// step-* slugs bill StepFun — both split off every card the same way.
-fn codex(mut extra: FileData) -> (ProviderSpend, Vec<ProviderSpend>, FileData, FileData) {
+/// into the card their login matches. Every model used in the app stays
+/// on its own card — Kimi OAuth / Moonshot turns routed through Codex
+/// and step-* slugs count here, priced by the route that served them.
+fn codex(mut extra: FileData) -> (ProviderSpend, Vec<ProviderSpend>) {
     let (cards, homes) = codex_homes_plan();
-    let mut kimi_routed = FileData::default();
-    let mut stepfun_routed = FileData::default();
     let mut spends = Vec::with_capacity(cards.len());
     // Sources signed in with a raw API key don't get ChatGPT offers.
     // A bare synced tree has no login of its own — it always joins card
@@ -3105,12 +3023,12 @@ fn codex(mut extra: FileData) -> (ProviderSpend, Vec<ProviderSpend>, FileData, F
             // Pi sessions that drove a Codex account (from the pi scan).
             merge_data(&mut data, std::mem::take(&mut extra));
         }
-        merge_data(&mut kimi_routed, split_kimi_routed(&mut data));
-        merge_data(&mut stepfun_routed, split_models_by(&mut data, is_stepfun_model));
+        // Every model used in the app stays on the app's own card —
+        // kimi-oauth/routers and step-* rows count here, priced as logged.
         spends.push(build_spend(id.clone(), name.clone(), data));
     }
     let default = spends.remove(0);
-    (default, spends, kimi_routed, stepfun_routed)
+    (default, spends)
 }
 
 // ---------------------------------------------------------------------------
@@ -3160,22 +3078,14 @@ fn stepcode_sessions_dir() -> PathBuf {
     )
 }
 
-/// pi plus oh-my-pi ("omp") plus Step Code — an omp or Step Code
-/// session file is byte-for-byte the pi format, only rooted at
-/// `~/.omp/agent/sessions` / `~/.stepcode/agent/sessions` instead.
-/// Deduped against every earlier entry in case an env override points
-/// one tool's dir at another's tree.
-fn pi_sessions_dirs() -> Vec<PathBuf> {
-    let omp = dirs::home_dir()
+/// oh-my-pi's sessions root — same v3 format as pi, under
+/// `~/.omp/agent/sessions`.
+fn omp_sessions_dir() -> PathBuf {
+    dirs::home_dir()
         .unwrap_or_default()
         .join(".omp")
         .join("agent")
-        .join("sessions");
-    let mut out: Vec<PathBuf> = Vec::new();
-    for dir in [pi_sessions_dir(), omp, stepcode_sessions_dir()] {
-        push_unique(&mut out, dir);
-    }
-    out
+        .join("sessions")
 }
 
 /// Dedupe by canonical identity, not spelling: two env spellings that
@@ -3193,24 +3103,48 @@ fn push_unique(out: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
-/// The per-file cache stores ONE FileData per path, but a pi file can hold
-/// usage for several destination cards — so models are stored tagged
-/// ("claude␁<model>") and untagged by take_tagged() after the scan.
+/// The per-file cache stores ONE FileData per path, but a pi file can
+/// hold usage billed to several routes — so models are stored tagged
+/// ("claude␁<model>") and untagged by take_tagged() at fold time. The
+/// tag marks the actual **billing route** (which also scopes pricing),
+/// not the destination card — pi_fold decides where each tag lands, and
+/// Step Code files fold every tag onto the StepFun card.
 const PI_SEP: char = '\u{1}';
 
+/// The billing-route tags pi_line assigns. `stepfun-step-plan`/
+/// `stepfun-ai-step-plan` name the plan route itself → `step-plan`;
+/// other `step`/`stepfun*` providers are vendor or PAYG routes →
+/// `stepfun`; `step-model` is only the model-name fallback (a `step-*`
+/// slug on an unrecognized provider — counted on the StepFun card,
+/// never in the Step Plan estimate); `other` keeps unknown routes
+/// bounded instead of dropping them in the cache (generic pi drops
+/// them at fold; Step Code folds them into StepFun). Only `step-plan`
+/// feeds the Plan Credits estimate.
+const PI_TAGS: [&str; 7] = [
+    "claude",
+    "codex",
+    "aihubmix",
+    "stepfun",
+    "step-plan",
+    "step-model",
+    "other",
+];
+
 /// One pi session-log line → spend event. Only assistant "message" lines
-/// carry usage; pi's `provider` field says whose account it drove
-/// (mirroring upstream OpenUsage's mapping — pi providers with no local
-/// spend source here are skipped). `anthropic`/`claude-agent-sdk` →
-/// Claude, `openai-codex` → Codex, `aihubmix` → AihubMix, `step` →
-/// StepFun (Step Code's provider name), and any `stepfun*` provider
-/// name (omp calls its CN endpoint `stepfun-cn`) → StepFun — as does a
-/// `step-*` model on an unrecognized provider, since a custom-named
-/// StepFun endpoint still logs the upstream slug. Pi
-/// records an authoritative per-message usage.cost.total like OpenCode:
-/// a carried cost > 0 wins, a $0 cost (omp/subscription usage that isn't
-/// imputed) prices through the catalog. Duplicate message ids within a
-/// file (forked-session replays) keep the first occurrence.
+/// carry usage; pi's `provider` field is the billing route, tagged on
+/// the model so take_tagged can route it later: `anthropic`/
+/// `claude-agent-sdk` → `claude`, `openai-codex` → `codex`, `aihubmix` →
+/// `aihubmix`, the two `stepfun*-step-plan` ids → `step-plan` (the plan
+/// route itself — the only tag the Credits estimate reads), `step` →
+/// `stepfun` (Step Code's provider name), any other `stepfun*` provider
+/// (omp calls its CN endpoint `stepfun-cn`; `stepfun`/`stepfun-ai` are
+/// PAYG routes) → `stepfun`, a `step-*` model on an unrecognized
+/// provider → `step-model`, everything else → `other`. Pi records an
+/// authoritative
+/// per-message usage.cost.total like OpenCode: a carried cost > 0 wins,
+/// a $0 cost (omp/subscription usage that isn't imputed) prices through
+/// the catalog. Duplicate message ids within a file (forked-session
+/// replays) keep the first occurrence.
 fn pi_line(seen: &mut HashSet<String>, line: &str, data: &mut FileData) {
     if !line.contains("\"usage\"") {
         return;
@@ -3235,10 +3169,14 @@ fn pi_line(seen: &mut HashSet<String>, line: &str, data: &mut FileData) {
         "anthropic" | "claude-agent-sdk" => "claude",
         "openai-codex" => "codex",
         "aihubmix" => "aihubmix",
+        p if explicit_step_plan(p) => "step-plan",
         "step" => "stepfun",
         p if p.to_lowercase().starts_with("stepfun") => "stepfun",
-        _ if is_stepfun_model(model) => "stepfun",
-        _ => return,
+        // The model-name fallback keeps generic pi rows compatible, but
+        // it is only a guess — kept on its own tag so it lands on the
+        // StepFun card without ever counting as identified plan usage.
+        _ if is_stepfun_model(model) => "step-model",
+        _ => "other",
     };
     if let Some(id) = v.get("id").and_then(Value::as_str) {
         if !seen.insert(id.to_string()) {
@@ -3322,41 +3260,97 @@ fn take_tagged(data: &mut FileData, card: &str) -> FileData {
     out
 }
 
+/// One pi-format session file → tagged FileData. The replay/append
+/// checkpoints are shared across all pi-family roots — a file is parsed
+/// once per change no matter which pool it lands in.
+fn pi_file(file: &Path) -> FileData {
+    if cache_unchanged(file) {
+        return file_days(file, &mut |_, _| {});
+    }
+    let tail = will_resume_tail(file);
+    let mut seen = if tail { load_pi_seen(file) } else { HashSet::new() };
+    let data = if tail && !seen.is_empty() {
+        file_days(file, &mut |line, data| pi_line(&mut seen, line, data))
+    } else if tail {
+        file_days_stateful(file, &mut |line, data| pi_line(&mut seen, line, data))
+    } else {
+        file_days(file, &mut |line, data| pi_line(&mut seen, line, data))
+    };
+    store_pi_seen(file, seen);
+    data
+}
+
 /// Pi is a bring-your-own-account agent, so its usage belongs on the card
 /// of the account it drove rather than a card of its own — a Claude sub
 /// used inside pi lands on the Claude card, Codex likewise (the fold
 /// upstream OpenUsage ships). oh-my-pi ("omp") writes the same format
-/// under `~/.omp/agent/sessions`, and Step Code (StepFun's pi-fork CLI)
-/// under `~/.stepcode/agent/sessions`; their StepFun/AihubMix rows fold
-/// the same way.
-fn pi() -> (FileData, FileData, FileData, FileData) {
-    let mut files = Vec::new();
-    for root in pi_sessions_dirs() {
+/// under `~/.omp/agent/sessions`. Step Code is the StepFun host app:
+/// every route its sessions drove stays on the StepFun card — the host's
+/// own usage — while ordinary pi rows join the card their billing route
+/// names.
+fn pi() -> (FileData, FileData, FileData, FileData, f64) {
+    let step_root = stepcode_sessions_dir();
+    let step_canon = std::fs::canonicalize(&step_root).unwrap_or_else(|_| step_root.clone());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    // Step Code first: a file reachable from its canonical root is Step
+    // Code's even when an env override points a generic root at the same
+    // tree — overlapping root/file identities dedupe once and the Step
+    // Code fold wins.
+    for dir in [step_root, pi_sessions_dir(), omp_sessions_dir()] {
+        push_unique(&mut dirs, dir);
+    }
+    let mut step_code = FileData::default();
+    let mut generic = FileData::default();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for root in dirs {
+        let is_step =
+            std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()) == step_canon;
+        let mut files = Vec::new();
         recent_jsonl_files(&root, &mut files);
-    }
-    let mut all = FileData::default();
-    for file in files {
-        if cache_unchanged(&file) {
-            merge_data(&mut all, file_days(&file, &mut |_, _| {}));
-            continue;
+        for file in files {
+            let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            if !seen_files.insert(canon) {
+                continue;
+            }
+            merge_data(if is_step { &mut step_code } else { &mut generic }, pi_file(&file));
         }
-        let tail = will_resume_tail(&file);
-        let mut seen = if tail { load_pi_seen(&file) } else { HashSet::new() };
-        let data = if tail && !seen.is_empty() {
-            file_days(&file, &mut |line, data| pi_line(&mut seen, line, data))
-        } else if tail {
-            file_days_stateful(&file, &mut |line, data| pi_line(&mut seen, line, data))
-        } else {
-            file_days(&file, &mut |line, data| pi_line(&mut seen, line, data))
-        };
-        store_pi_seen(&file, seen);
-        merge_data(&mut all, data);
     }
-    let claude = take_tagged(&mut all, "claude");
-    let codex = take_tagged(&mut all, "codex");
-    let aihubmix = take_tagged(&mut all, "aihubmix");
-    let stepfun = take_tagged(&mut all, "stepfun");
-    (claude, codex, aihubmix, stepfun)
+    pi_fold(step_code, generic)
+}
+
+/// Fold the two tagged pools into per-card FileData plus the Step Plan
+/// month estimate. Step Code merges EVERY tag into StepFun once — the
+/// host app's own usage; generic pi joins each mapped tag to its card
+/// (claude/codex/aihubmix/stepfun/step-plan/step-model) and drops
+/// `other` — generic pi has no card for unknown routes. Both `stepfun`
+/// and `step-plan` display on the StepFun card, but only `step-plan`
+/// (a provider that names the plan route itself) counts toward the
+/// estimate; PAYG `stepfun*` routes, the `step-model` fallback and
+/// foreign routes stay out of it.
+fn pi_fold(
+    mut step_code: FileData,
+    mut generic: FileData,
+) -> (FileData, FileData, FileData, FileData, f64) {
+    let mut stepfun = FileData::default();
+    let mut plan_usd = 0.0;
+    for tag in PI_TAGS {
+        let part = take_tagged(&mut step_code, tag);
+        if tag == "step-plan" {
+            plan_usd += month_cost_of(&part);
+        }
+        merge_data(&mut stepfun, part);
+    }
+    let claude = take_tagged(&mut generic, "claude");
+    let codex = take_tagged(&mut generic, "codex");
+    let aihubmix = take_tagged(&mut generic, "aihubmix");
+    for tag in ["stepfun", "step-plan", "step-model"] {
+        let part = take_tagged(&mut generic, tag);
+        if tag == "step-plan" {
+            plan_usd += month_cost_of(&part);
+        }
+        merge_data(&mut stepfun, part);
+    }
+    (claude, codex, aihubmix, stepfun, plan_usd)
 }
 
 /// Grok CLI appends one global log at ~/.grok/logs/unified.jsonl (or under
@@ -3461,16 +3455,15 @@ fn grok_line(model_by_pid: &mut HashMap<i64, String>, line: &str, data: &mut Fil
 
 /// OpenCode stores real per-message costs in its database — no pricing
 /// table needed.
-/// OpenCode's local log covers every provider routed through it. Gateway
-/// providers with their own Pane card (AihubMix) split into their own
-/// spend slice — their dollars belong to that account, and the split gives
-/// the card its Today/Yesterday/30d rows and Usage Trend; everything else
-/// stays under OpenCode.
-/// Returns OpenCode's spend plus the AihubMix and StepFun rows as raw
-/// FileData — the caller merges in traffic from other CLIs (Claude Code,
-/// Codex) before building each card's spend. StepFun rows arrive either
-/// under a `stepfun` provider id or as `step-*` model slugs logged while
-/// pointed at the Step Plan base URL.
+/// OpenCode's local log covers every provider routed through it — and
+/// every model used in the app stays on the OpenCode card (or its
+/// extra-account cards): which provider billed a row only scopes how a
+/// $0 row is priced, never where the row lands. Returns OpenCode's spend
+/// FileData plus a second, non-published partial: month-to-date USD of
+/// rows on an identified Step Plan route (`stepfun-step-plan` /
+/// `stepfun-ai-step-plan`) for the StepFun card's Credits estimate —
+/// neither the model name nor a PAYG `stepfun*` provider is proof of
+/// plan usage.
 /// OpenCode writes `cost: 0` when its own price table doesn't know the
 /// model — brand-new models (qwen4-max on Go) and, since early Nov 2026,
 /// most Go-plan rows — so the tokens show at $0. Price those through
@@ -3510,10 +3503,10 @@ fn opencode_zero_cost_price(
 
 fn fold_opencode_data(
     events: impl IntoIterator<Item = providers::opencode::CostEvent>,
-) -> (FileData, FileData, FileData) {
+) -> (FileData, f64) {
     let mut oc = FileData::default();
-    let mut aihubmix = FileData::default();
-    let mut stepfun = FileData::default();
+    let mut step_plan = 0.0;
+    let (month_start, today) = current_month_days();
     for (ts_ms, cost, tokens, model, provider, split) in events {
         if let Some(ts) = DateTime::from_timestamp_millis(ts_ms as i64) {
             let cost = if cost > 0.0 {
@@ -3521,37 +3514,40 @@ fn fold_opencode_data(
             } else {
                 opencode_zero_cost_price(&model, &provider, &split, ts).unwrap_or(0.0)
             };
-            let target = if provider == "aihubmix" {
-                &mut aihubmix
-            } else if provider == "stepfun" || is_stepfun_model(&model) {
-                &mut stepfun
-            } else {
-                &mut oc
-            };
-            add_event(target, ts, &model, cost, tokens);
+            if explicit_step_plan(&provider) {
+                let day = day_of_utc(ts);
+                if day >= month_start && day <= today {
+                    step_plan += cost;
+                }
+            }
+            add_event(&mut oc, ts, &model, cost, tokens);
         }
     }
-    (oc, aihubmix, stepfun)
+    (oc, step_plan)
 }
 
 /// One discovery pass, then partition. Calling extra_ledger_homes twice
 /// could move a dir across the default/extra boundary if auth swapped
-/// between the two reads and double-count that ledger.
-fn opencode_accounts() -> (ProviderSpend, Vec<ProviderSpend>, FileData, FileData) {
+/// between the two reads and double-count that ledger. The third return
+/// is the Step Plan estimate partial — identified `stepfun*-step-plan`
+/// provider rows across every ledger home. BYOK-only homes (no Go
+/// login of their own) merge into the base card with their `opencode-go`
+/// rows excluded — that history may belong to a different login.
+fn opencode_accounts() -> (ProviderSpend, Vec<ProviderSpend>, f64) {
     let homes = providers::opencode::extra_ledger_homes();
-    let (mut oc, mut aihubmix, mut stepfun) =
+    let (mut oc, mut plan) =
         fold_opencode_data(providers::opencode::collect_cost_events());
     let mut groups: std::collections::BTreeMap<String, (String, FileData)> =
         std::collections::BTreeMap::new();
-    for (id, name, dir) in homes {
-        let (data, extra_ai, extra_sf) =
-            fold_opencode_data(providers::opencode::collect_cost_events_in(&dir));
-        merge_data(&mut aihubmix, extra_ai);
-        merge_data(&mut stepfun, extra_sf);
-        if id == "opencode" {
+    for home in homes {
+        let (data, extra_plan) = fold_opencode_data(home.spend_events());
+        plan += extra_plan;
+        if home.id == "opencode" {
             merge_data(&mut oc, data);
         } else {
-            let entry = groups.entry(id).or_insert((name, FileData::default()));
+            let entry = groups
+                .entry(home.id)
+                .or_insert((home.name, FileData::default()));
             merge_data(&mut entry.1, data);
         }
     }
@@ -3559,7 +3555,7 @@ fn opencode_accounts() -> (ProviderSpend, Vec<ProviderSpend>, FileData, FileData
         .into_iter()
         .map(|(id, (name, data))| build_spend(id, name, data))
         .collect();
-    (build_spend("opencode", "OpenCode", oc), extras, aihubmix, stepfun)
+    (build_spend("opencode", "OpenCode", oc), extras, plan)
 }
 
 /// Devin CLI keeps per-request token metrics in its local sessions.db
@@ -3635,14 +3631,14 @@ fn droid() -> ProviderSpend {
 }
 
 /// DeepSeek Harness desktop sessions (~/.dsh/sessions, zstd JSONL) —
-/// providers::dsh decodes each turn with the route that served it.
-/// `deepseek-*` providers bill the platform account (DeepSeek card);
-/// `aihubmix` routes price on the gateway's own card and land on the
-/// AihubMix card like pi's rows. Returns (deepseek, aihubmix) buckets.
-fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, FileData) {
-    let mut deepseek = FileData::default();
-    let mut aihubmix = FileData::default();
-    let mut skipped: HashMap<String, u64> = HashMap::new();
+/// providers::dsh decodes each turn with the route that served it. Every
+/// route lands on the DeepSeek card — the billing route only scopes the
+/// price: `deepseek-*` providers price the platform card (with the
+/// weekday peak windows), `aihubmix` routes price the gateway's own
+/// card, other billing routes look up the logged slug and count unpriced
+/// tokens when no source knows them (never skipped).
+fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> FileData {
+    let mut data = FileData::default();
     for ev in events {
         let Some(ts) = DateTime::from_timestamp_millis(ev.ts_ms) else {
             continue;
@@ -3652,7 +3648,7 @@ fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, 
             continue;
         }
         let provider = ev.provider.to_ascii_lowercase();
-        let (bucket, price_key) = if provider.starts_with("deepseek") {
+        let price_key = if provider.starts_with("deepseek") {
             // Harness' deepseek-* routes bill the DeepSeek platform, so
             // price on the provider-prefixed spelling: litellm's
             // `deepseek/` entries are the platform card, and an absent
@@ -3669,13 +3665,12 @@ fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, 
             } else {
                 seg
             };
-            (&mut deepseek, format!("deepseek/{base}"))
+            format!("deepseek/{base}")
         } else if provider == "aihubmix" {
-            let key = pricing::aihubmix_gateway_slug(&ev.model);
-            (&mut aihubmix, key)
+            pricing::aihubmix_gateway_slug(&ev.model)
         } else {
-            *skipped.entry(provider).or_insert(0) += 1;
-            continue;
+            // BYOK/custom routes keep the logged slug for the lookup.
+            ev.model.clone()
         };
         let u = pricing::Usage {
             input: ev.input,
@@ -3690,22 +3685,19 @@ fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, 
         });
         match priced {
             Some((price_key, p)) => add_event(
-                bucket,
+                &mut data,
                 ts,
                 &ev.model,
                 cost_for(&price_key, &p, &u, 200_000.0, ts),
                 tokens,
             ),
-            None => note_unpriced(bucket, ts, &ev.model, tokens),
+            None => note_unpriced(&mut data, ts, &ev.model, tokens),
         }
     }
-    if !skipped.is_empty() {
-        eprintln!("[pane] spend: dsh skipped non-deepseek routes {skipped:?}");
-    }
-    (deepseek, aihubmix)
+    data
 }
 
-fn deepseek_harness() -> (FileData, FileData) {
+fn deepseek_harness() -> FileData {
     let (events, complete) =
         providers::dsh::collect_usage_events(scan_cutoff(Local::now()));
     if !complete {
@@ -4057,12 +4049,13 @@ fn qwen() -> ProviderSpend {
 }
 
 /// Kimi Code spend: CLI sessions under ~/.kimi-code/sessions — each
-/// agent's wire.jsonl logs one usage.record per turn. Files on the plan
-/// card when a login or pasted plan key exists *and* the card is on;
-/// otherwise they stay on Moonshot so API-only installs (and leftover
-/// logs, or a Kimi card still sitting in Disabled after `kimi login`)
-/// don't lose the dollars.
-fn kimi(extra: FileData) -> ProviderSpend {
+/// agent's wire.jsonl logs one usage.record per turn. The app's own logs
+/// always land on the Kimi card; turns other CLIs billed to
+/// Kimi/Moonshot (Codex through a router, Claude Code on Moonshot's
+/// endpoint) stay on their own cards now — the app's card counts the
+/// app's usage, not the vendor's. The remote Moonshot quota snapshot
+/// still folds into this card in lib.rs.
+fn kimi() -> ProviderSpend {
     let root = providers::kimi::code_home().join("sessions");
     let mut files = Vec::new();
     recent_jsonl_files(&root, &mut files);
@@ -4071,22 +4064,7 @@ fn kimi(extra: FileData) -> ProviderSpend {
         let data = file_days(&file, &mut |line, data| kimi_line(line, data));
         merge_data(&mut all, data);
     }
-    // Kimi/Moonshot-billed turns other CLIs logged (Codex through a
-    // router, Claude Code on Moonshot's endpoint) join the same card.
-    merge_data(&mut all, extra);
-    let (id, name) = kimi_spend_target(
-        providers::kimi::has_credentials(),
-        providers::provider_disabled("kimi"),
-    );
-    build_spend(id, name, all)
-}
-
-fn kimi_spend_target(has_login: bool, kimi_disabled: bool) -> (&'static str, &'static str) {
-    if has_login && !kimi_disabled {
-        ("kimi", "Kimi Code")
-    } else {
-        ("moonshot", "Kimi API")
-    }
+    build_spend("kimi", "Kimi Code", all)
 }
 
 /// Cursor spend from the dashboard's usage-events CSV export (fetched by the
@@ -4256,27 +4234,16 @@ pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
     if let Ok(mut s) = staged_hours().lock() {
         s.clear();
     }
-    let (pi_claude, pi_codex, pi_aihubmix, pi_stepfun) = pi();
+    let (pi_claude, pi_codex, pi_aihubmix, pi_stepfun, pi_step_plan) = pi();
     // Claude / Codex / OpenCode / Devin used to run one after another on
     // this machine that is minutes of IO. They touch different trees.
-    let mut list = std::thread::scope(|s| {
+    let (mut list, step_plan_usd) = std::thread::scope(|s| {
         let claude_t = s.spawn(|| {
             spend_step("claude", || {
-                let (sp, mut mm, mut qw, mut km, mut sf) = claude(pi_claude);
-                let (extras, mm2, qw2, km2, sf2) = claude_extra_accounts();
-                merge_data(&mut mm, mm2);
-                merge_data(&mut qw, qw2);
-                merge_data(&mut km, km2);
-                merge_data(&mut sf, sf2);
-                (sp, extras, mm, qw, km, sf)
+                (claude(pi_claude), claude_extra_accounts())
             })
         });
-        let codex_t = s.spawn(|| {
-            spend_step("codex", || {
-                let (sp, extras, km, sf) = codex(pi_codex);
-                (sp, extras, km, sf)
-            })
-        });
+        let codex_t = s.spawn(|| spend_step("codex", || codex(pi_codex)));
         let oc_t = s.spawn(|| spend_step("opencode", opencode_accounts));
         let hermes_t = s.spawn(|| spend_step("hermes", hermes));
         let grok_t = s.spawn(|| spend_step("grok", grok));
@@ -4286,61 +4253,43 @@ pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
         let agy_t = s.spawn(|| spend_step("antigravity", antigravity));
         let qwen_t = s.spawn(|| spend_step("qwen", qwen));
 
-        let (claude_sp, extra_claude_spends, mut minimax_extra, aihubmix_via_claude, mut kimi_routed, mut stepfun_data) =
-            take_join(claude_t, "claude", (
+        let (claude_sp, extra_claude_spends) = take_join(
+            claude_t,
+            "claude",
+            (
                 build_spend("claude", "Claude", FileData::default()),
                 Vec::new(),
-                FileData::default(),
-                FileData::default(),
-                FileData::default(),
-                FileData::default(),
-            ));
-        let (codex_sp, extra_codex_spends, kimi_via_codex, stepfun_via_codex) = take_join(
+            ),
+        );
+        let (codex_sp, extra_codex_spends) = take_join(
             codex_t,
             "codex",
             (
                 build_spend("codex", "Codex", FileData::default()),
                 Vec::new(),
-                FileData::default(),
-                FileData::default(),
             ),
         );
-        merge_data(&mut kimi_routed, kimi_via_codex);
-        merge_data(&mut stepfun_data, stepfun_via_codex);
-        let (opencode_sp, extra_opencode_spends, mut aihubmix_data, stepfun_via_opencode) = take_join(
+        let (opencode_sp, extra_opencode_spends, oc_step_plan) = take_join(
             oc_t,
             "opencode",
             (
                 build_spend("opencode", "OpenCode", FileData::default()),
                 Vec::new(),
-                FileData::default(),
-                FileData::default(),
+                0.0,
             ),
         );
-        let (deepseek_data, dsh_aihubmix) = take_join(
-            dsh_t,
-            "deepseek",
-            (FileData::default(), FileData::default()),
+        let deepseek_data = take_join(dsh_t, "deepseek", FileData::default());
+        let hermes_sp = take_join(
+            hermes_t,
+            "hermes",
+            build_spend("hermes", "Hermes", FileData::default()),
         );
-        merge_data(&mut aihubmix_data, aihubmix_via_claude);
-        merge_data(&mut aihubmix_data, dsh_aihubmix);
-        merge_data(&mut stepfun_data, stepfun_via_opencode);
-        merge_data(&mut aihubmix_data, pi_aihubmix);
-        merge_data(&mut stepfun_data, pi_stepfun);
-        let mut hermes_rest = Vec::new();
-        for (id, name, data) in take_join(hermes_t, "hermes", Vec::new()) {
-            if id == "minimax" {
-                merge_data(&mut minimax_extra, data);
-            } else {
-                hermes_rest.push(build_spend(id, name, data));
-            }
-        }
         let mut list = vec![
             claude_sp,
             codex_sp,
             take_join(grok_t, "grok", build_spend("grok", "Grok", FileData::default())),
             opencode_sp,
-            build_spend("aihubmix", "AihubMix", aihubmix_data),
+            build_spend("aihubmix", "AihubMix", pi_aihubmix),
             build_spend("deepseek", "DeepSeek", deepseek_data),
             take_join(devin_t, "devin", build_spend("devin", "Devin", FileData::default())),
             take_join(
@@ -4353,16 +4302,16 @@ pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
                 "antigravity",
                 build_spend("antigravity", "Antigravity", FileData::default()),
             ),
-            minimax(minimax_extra),
-            stepfun(stepfun_data),
-            kimi(kimi_routed),
+            minimax(),
+            stepfun(pi_stepfun),
+            kimi(),
             take_join(qwen_t, "qwen", build_spend("qwen", "Qwen Code", FileData::default())),
         ];
         list.extend(extra_claude_spends);
         list.extend(extra_codex_spends);
         list.extend(extra_opencode_spends);
-        list.extend(hermes_rest);
-        list
+        list.push(hermes_sp);
+        (list, pi_step_plan + oc_step_plan)
     });
     if let Some(csv) = cursor_csv {
         list.push(cursor_from_csv(&csv));
@@ -4382,14 +4331,10 @@ pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
     if let Ok(mut recent) = recent_hours().lock() {
         *recent = Some((staged, scan_started_ms, !SCAN_INCOMPLETE.load(Ordering::Relaxed)));
     }
-    // Publish before has_data filters: a scanned-but-quiet provider still
+    // Publish before has_data filters: a scanned-but-quiet month still
     // reads as Some(0.0) rather than "no scan yet".
-    if let Ok(mut slot) = MONTH_COST.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = Some(
-            list.iter()
-                .map(|sp| (sp.id.clone(), sp.month_cost))
-                .collect(),
-        );
+    if let Ok(mut slot) = STEP_PLAN_MONTH.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(step_plan_usd);
     }
     list.into_iter().filter(ProviderSpend::has_data).collect()
 }
@@ -5172,22 +5117,38 @@ mod tests {
         assert!(serde_json::from_str::<PersistFile>(r#"{"version":1}"#).is_err());
     }
 
-    // ---- Hermes: billing-route buckets -----------------------------------
+    // ---- Hermes: every route lands on the Hermes card ---------------------
 
+    /// Two billing routes in one session table still produce one Hermes
+    /// pile: recorded cost and token totals sum across routes, and each
+    /// model keeps its logged name. The route only scopes pricing.
     #[test]
-    fn hermes_routes_land_in_the_right_slice() {
-        assert_eq!(hermes_bucket("minimax-oauth", "").0, "minimax");
-        assert_eq!(hermes_bucket("MiniMax", "").0, "minimax");
-        assert_eq!(hermes_bucket("openrouter", "").0, "openrouter");
-        assert_eq!(hermes_bucket("nous-api", "").0, "hermes");
-        assert_eq!(hermes_bucket("aihubmix", "").0, "hermes");
-        assert_eq!(hermes_bucket("custom", "").0, "hermes");
-        assert_eq!(hermes_bucket("custom", "https://aihubmix.com/v1").0, "hermes");
-        assert_eq!(
-            hermes_bucket("custom", "https://api.minimax.io/v1").0,
-            "minimax"
-        );
-        assert_eq!(hermes_bucket("", "").0, "hermes");
+    fn hermes_mixed_routes_all_land_on_the_card() {
+        let ev = |model: &str, provider: &str, url: &str, cost: f64, toks: f64| {
+            providers::hermes::HermesUsage {
+                ts_ms: 1_794_857_000_000,
+                start_ms: 1_794_857_000_000,
+                model: model.to_string(),
+                billing_provider: provider.to_string(),
+                billing_base_url: url.to_string(),
+                session_id: "s1".into(),
+                task: "t".into(),
+                input: toks,
+                output: 0.0,
+                reasoning: 0.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+                cost_usd: cost,
+            }
+        };
+        let data = hermes_priced(vec![
+            ev("MiniMax-M3", "minimax-oauth", "", 2.0, 500.0),
+            ev("gpt-5.6", "openrouter", "", 3.0, 700.0),
+        ]);
+        assert_eq!(cost_sum(&data), 5.0);
+        assert_eq!(tokens_sum(&data), 1_200.0);
+        assert!(data.days.keys().any(|(_, m)| m == "MiniMax-M3"));
+        assert!(data.days.keys().any(|(_, m)| m == "gpt-5.6"));
     }
 
     // ---- Codex: child-session replay gate --------------------------------
@@ -6451,10 +6412,12 @@ mod tests {
     }
 
     /// Codex sessions driven through a router against the Kimi plan log
-    /// "kimi-oauth/k3" turns — those bill Moonshot, not the ChatGPT sub,
-    /// so they move off the Codex card with the vendor prefix peeled.
+    /// "kimi-oauth/k3" turns bill Moonshot, not the ChatGPT sub — but
+    /// they are usage inside the Codex app, so they stay on the Codex
+    /// card under the logged name. Billing route only changes how a row
+    /// is priced, never where it lands.
     #[test]
-    fn codex_kimi_oauth_rows_move_to_the_kimi_card() {
+    fn codex_kimi_oauth_rows_stay_on_the_source_card() {
         let lines = vec![
             json!({"timestamp": "2026-08-18T10:00:00Z", "type": "turn_context",
                    "payload": {"model": "gpt-5.6-sol"}})
@@ -6465,32 +6428,11 @@ mod tests {
             .to_string(),
             token_count_line("2026-08-18T10:01:01Z", Some((2_000.0, 200.0)), (3_000.0, 300.0)),
         ];
-        let mut all = codex_run(&lines);
-        let moved = split_kimi_routed(&mut all);
-        // The GPT turn stays on Codex; the Kimi turn moves, prefix peeled.
-        assert!(all.days.keys().all(|(_, m)| m == "gpt-5.6-sol"));
-        assert_eq!(tokens_sum(&all), 1_100.0);
-        assert!(moved.days.keys().all(|(_, m)| m == "k3"), "{:?}", moved.days.keys());
-        assert_eq!(tokens_sum(&moved), 2_200.0);
-    }
-
-    #[test]
-    fn strip_kimi_prefix_covers_every_spelling() {
-        assert_eq!(strip_kimi_prefix("kimi-oauth/k3"), "k3");
-        assert_eq!(strip_kimi_prefix("kimi-code/k3"), "k3");
-        assert_eq!(strip_kimi_prefix("moonshot-ai/kimi-k3"), "kimi-k3");
-        assert_eq!(strip_kimi_prefix("moonshot/kimi-k2.5"), "kimi-k2.5");
-        assert_eq!(strip_kimi_prefix("kimi-k3"), "kimi-k3");
-        assert_eq!(strip_kimi_prefix("Kimi-OAuth/K3"), "K3");
-        assert_eq!(strip_kimi_prefix("moonshotai/kimi-k2"), "kimi-k2");
-    }
-
-    #[test]
-    fn kimi_spend_stays_on_moonshot_without_login() {
-        assert_eq!(kimi_spend_target(true, false), ("kimi", "Kimi Code"));
-        assert_eq!(kimi_spend_target(false, false), ("moonshot", "Kimi API"));
-        assert_eq!(kimi_spend_target(true, true), ("moonshot", "Kimi API"));
-        assert_eq!(kimi_spend_target(false, true), ("moonshot", "Kimi API"));
+        let all = codex_run(&lines);
+        // All 3300 tokens under the source account, both model names kept.
+        assert_eq!(tokens_sum(&all), 3_300.0);
+        assert!(all.days.keys().any(|(_, m)| m == "gpt-5.6-sol"));
+        assert!(all.days.keys().any(|(_, m)| m == "kimi-oauth/k3"));
     }
 
     /// Live diagnostic (ignored): what each spend source produced from
@@ -6529,7 +6471,11 @@ mod tests {
                                   "cacheWrite": 0.0, "totalTokens": 500.0,
                                   "cost": {"total": 0.0}}}})
         .to_string();
-        let unmapped = carried.replace("\"anthropic\"", "\"nvidia-nim\"");
+        // Unknown billing route: tagged `other` (bounded in the cache)
+        // rather than dropped — the fold owns the drop for generic pi.
+        let unmapped = carried
+            .replace("\"m1\"", "\"m9\"")
+            .replace("\"anthropic\"", "\"nvidia-nim\"");
         // Cost recorded but no token counters: the dollars still count.
         let cost_only = json!({"type": "message", "id": "m3", "timestamp": "2026-08-03T10:02:00Z",
             "message": {"role": "assistant", "provider": "anthropic", "model": "pi-test-model",
@@ -6538,12 +6484,14 @@ mod tests {
         pi_line(&mut seen, &carried, &mut data);
         pi_line(&mut seen, &carried, &mut data); // duplicate id → dropped
         pi_line(&mut seen, &zero_cost, &mut data);
-        pi_line(&mut seen, &unmapped, &mut data); // no card here → dropped
+        pi_line(&mut seen, &unmapped, &mut data);
         pi_line(&mut seen, &cost_only, &mut data);
 
         let claude = take_tagged(&mut data, "claude");
         let codex = take_tagged(&mut data, "codex");
+        let other = take_tagged(&mut data, "other");
         assert!(data.days.is_empty() && data.unpriced.is_empty());
+        assert_eq!(tokens_sum(&other), 500.0);
         // Carried costs used directly, replay dropped: 1.25 + 0.75.
         assert_eq!(claude.days.values().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(2.0, 500.0)]);
         assert!(claude.days.keys().all(|(_, m)| m == "pi-test-model"));
@@ -6567,6 +6515,15 @@ mod tests {
         let aihubmix = stepfun_cn
             .replace("\"o1\"", "\"o2\"")
             .replace("\"stepfun-cn\"", "\"aihubmix\"");
+        // The plan route names itself: stepfun-step-plan / stepfun-ai-step-plan.
+        let plan_ai = stepfun_cn
+            .replace("\"o1\"", "\"o5\"")
+            .replace("\"stepfun-cn\"", "\"stepfun-ai-step-plan\"")
+            .replace("\"step-5-preview\"", "\"step-5\"");
+        let plan_global = stepfun_cn
+            .replace("\"o1\"", "\"o6\"")
+            .replace("\"stepfun-cn\"", "\"stepfun-step-plan\"")
+            .replace("\"step-5-preview\"", "\"step-5\"");
         // A custom provider name pointed at StepFun still routes by model.
         let gateway = json!({"type": "message", "id": "o3", "timestamp": "2026-08-03T10:01:00Z",
             "message": {"role": "assistant", "provider": "my-gateway", "model": "step-3.7-flash",
@@ -6583,7 +6540,7 @@ mod tests {
                                   "cacheWrite": 0.0, "totalTokens": 0.0,
                                   "cost": {"total": 0.0}}}})
         .to_string();
-        for line in [&stepfun_cn, &aihubmix, &gateway, &err] {
+        for line in [&stepfun_cn, &aihubmix, &plan_ai, &plan_global, &gateway, &err] {
             pi_line(&mut seen, line, &mut data);
         }
 
@@ -6591,15 +6548,24 @@ mod tests {
         let codex = take_tagged(&mut data, "codex");
         let mix = take_tagged(&mut data, "aihubmix");
         let stepfun = take_tagged(&mut data, "stepfun");
+        let step_plan = take_tagged(&mut data, "step-plan");
+        let step_model = take_tagged(&mut data, "step-model");
         assert!(data.days.is_empty() && data.unpriced.is_empty());
         assert_eq!(tokens_sum(&claude), 0.0);
         assert_eq!(tokens_sum(&codex), 0.0);
         assert_eq!(tokens_sum(&mix), 26504.0);
-        // stepfun-cn + the model-prefix fallback; the 402 row contributed
-        // nothing.
-        assert_eq!(tokens_sum(&stepfun), 26504.0 + 150.0);
+        // stepfun-cn is a vendor/PAYG route — it lands on the card but
+        // is not plan billing; the 402 row contributed nothing.
+        assert_eq!(tokens_sum(&stepfun), 26504.0);
         assert!(stepfun.days.keys().any(|(_, m)| m == "step-5-preview"));
-        assert!(stepfun.days.keys().any(|(_, m)| m == "step-3.7-flash"));
+        // The two *-step-plan providers tag separately — only they feed
+        // the Step Plan estimate at fold.
+        assert_eq!(tokens_sum(&step_plan), 2.0 * 26504.0);
+        assert!(step_plan.days.keys().all(|(_, m)| m == "step-5"));
+        // The model-name fallback tags separately — it lands on the
+        // StepFun card at fold, never in the plan estimate.
+        assert_eq!(tokens_sum(&step_model), 150.0);
+        assert!(step_model.days.keys().any(|(_, m)| m == "step-3.7-flash"));
     }
 
     /// Bare Argon takes Google's dated intro card; the aihubmix/ spelling
@@ -6779,7 +6745,7 @@ mod tests {
     /// `hy4` is Tencent's model on AIHubMix's Anthropic-compatible
     /// endpoint — Claude Code logs it bare, so it prices the gateway
     /// card ($0.8823 in / $2.647 out / $0.4412 cache read per MTok) and
-    /// stays on the Claude card until split_aihubmix_routed moves it.
+    /// stays on the Claude card: BYOK rows count on the app's own card.
     #[test]
     fn claude_hy4_rows_price_on_the_gateway_card() {
         let line = json!({"type": "assistant", "timestamp": "2026-10-14T12:00:00Z",
@@ -6820,11 +6786,13 @@ mod tests {
         assert!((cost - 0.775).abs() < 1e-9, "{cost}");
     }
 
-    /// Harness `deepseek-*` routes bill the platform card (with the
-    /// official weekday peak windows); `aihubmix` routes go to the
-    /// gateway card's bucket; anything else is skipped.
+    /// Every Harness route lands on the DeepSeek card — the billing route
+    /// only scopes the price. `deepseek-*` routes bill the platform card
+    /// (with the official weekday peak windows); `aihubmix` routes price
+    /// the gateway card and keep the logged name; foreign routes look up
+    /// the logged slug and count tokens unpriced when no source knows it.
     #[test]
-    fn dsh_routes_split_and_price() {
+    fn dsh_routes_price_on_the_source_card() {
         let ev = |ts: &str, provider: &str, model: &str, cr: f64| providers::dsh::DshEvent {
             ts_ms: DateTime::parse_from_rfc3339(ts).unwrap().timestamp_millis(),
             provider: provider.to_string(),
@@ -6838,17 +6806,16 @@ mod tests {
 
         // Saturday — off-peak official card: $0.15 in + $0.60 out +
         // $0.003 cache read per MTok = 0.753.
-        let (ds, mix) = deepseek_harness_priced(vec![ev(
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
             "deepseek-account",
             "deepseek-flash",
             1_000_000.0,
         )]);
         assert!((total(&ds) - 0.753).abs() < 1e-9, "{}", total(&ds));
-        assert!(mix.days.is_empty());
 
         // Friday 02:00 UTC — peak window: 2x the card.
-        let (ds, _) = deepseek_harness_priced(vec![ev(
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-16T02:00:00Z",
             "deepseek-official",
             "deepseek-flash",
@@ -6856,112 +6823,74 @@ mod tests {
         )]);
         assert!((total(&ds) - 1.506).abs() < 1e-9, "{}", total(&ds));
 
-        // An aihubmix route lands on the aihubmix bucket at the gateway
-        // card ($0.155 + $0.62) and keeps the logged display name.
-        let (ds, mix) = deepseek_harness_priced(vec![ev(
+        // An aihubmix route stays on the card at the gateway price
+        // ($0.155 + $0.62) and keeps the logged display name.
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
             "aihubmix",
             "deepseek-v4.1-flash-1017",
             0.0,
         )]);
-        assert!(ds.days.is_empty());
-        assert!((total(&mix) - 0.775).abs() < 1e-9, "{}", total(&mix));
-        assert!(mix.days.keys().all(|(_, m)| m == "deepseek-v4.1-flash-1017"));
+        assert!((total(&ds) - 0.775).abs() < 1e-9, "{}", total(&ds));
+        assert!(ds.days.keys().all(|(_, m)| m == "deepseek-v4.1-flash-1017"));
 
         // AIHubMix's M3.1-Flash on the aihubmix route prices the gateway
         // card ($0.165 in + $0.66 out per MTok) and keeps the logged name.
-        let (ds, mix) = deepseek_harness_priced(vec![ev(
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
             "aihubmix",
             "MiniMax-M3.1-Flash",
             0.0,
         )]);
-        assert!(ds.days.is_empty());
-        assert!((total(&mix) - 0.825).abs() < 1e-9, "{}", total(&mix));
-        assert!(mix.days.keys().all(|(_, m)| m == "MiniMax-M3.1-Flash"));
+        assert!((total(&ds) - 0.825).abs() < 1e-9, "{}", total(&ds));
+        assert!(ds.days.keys().all(|(_, m)| m == "MiniMax-M3.1-Flash"));
 
         // A `tencent/`-prefixed hy4 on an aihubmix route still prices the
-        // gateway card ($0.8823 + $2.647 per MTok) in the aihubmix bucket.
-        let (ds, mix) = deepseek_harness_priced(vec![ev(
+        // gateway card ($0.8823 + $2.647 per MTok) on the source card.
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
             "aihubmix",
             "tencent/hy4",
             0.0,
         )]);
-        assert!(ds.days.is_empty());
-        assert!((total(&mix) - 3.5293).abs() < 1e-9, "{}", total(&mix));
-        assert!(mix.days.keys().all(|(_, m)| m == "tencent/hy4"));
+        assert!((total(&ds) - 3.5293).abs() < 1e-9, "{}", total(&ds));
+        assert!(ds.days.keys().all(|(_, m)| m == "tencent/hy4"));
 
-        // A foreign provider contributes to neither bucket.
-        let (ds, mix) = deepseek_harness_priced(vec![ev(
+        // A foreign route keeps its tokens on the card too — priced from
+        // the logged slug when a source knows it, counted unpriced when
+        // none does. Never skipped.
+        let ds = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
             "openrouter",
-            "deepseek-flash",
+            "pane-test-foreign-model",
             0.0,
         )]);
-        assert!(ds.days.is_empty() && mix.days.is_empty());
+        assert_eq!(tokens_sum(&ds), 2_000_000.0);
+        assert_eq!(ds.unpriced.get("pane-test-foreign-model"), Some(&1));
     }
 
-    /// DeepSeek, Gemini and Hy4 rows move to AihubMix only when a key
-    /// exists — otherwise they stay on Claude (DeepSeek and Tencent have
-    /// their own endpoints). Qwen always moves; its only path here is
-    /// the gateway.
+    /// BYOK/custom rows in Claude logs keep their recorded or catalog
+    /// price and stay on the source card — an unpriced foreign slug is
+    /// counted ⚠, never dropped.
     #[test]
-    fn aihubmix_routed_rows_split_by_configuration() {
-        let build = || {
-            let mut all = FileData::default();
-            for m in [
-                "claude-opus-5-5",
-                "deepseek-flash",
-                "gemini-4-argon",
-                "hy4",
-                "tencent/hy4",
-                "aihubmix/hy4",
-                "qwen3.8-max",
-                "coding-qwen4-max-preview",
-                "aihubmix/coding-qwen4-max-preview",
-                "aihubmix/qwen5-new",
-                "aihubmix/brand-new-model",
-            ] {
-                all.days.insert((1, m.to_string()), (1.0, 1.0));
-                all.hours.insert((2, m.to_string()), (1.0, 1.0));
-            }
-            all.unpriced.insert("deepseek-flash".to_string(), 1);
-            all
-        };
-        let names = |d: &FileData| -> String {
-            let mut v: Vec<&str> = d.days.keys().map(|(_, m)| m.as_str()).collect();
-            v.sort();
-            v.join(",")
-        };
-        // Unconfigured: only qwen moves; hy4 stays on Claude like
-        // deepseek and gemini.
-        let mut all = build();
-        let moved = split_aihubmix_routed(&mut all, false);
-        assert_eq!(
-            names(&moved),
-            "aihubmix/coding-qwen4-max-preview,aihubmix/qwen5-new,coding-qwen4-max-preview,qwen3.8-max"
-        );
-        assert!(all.days.keys().any(|(_, m)| m == "aihubmix/brand-new-model"));
-        assert!(all.days.keys().any(|(_, m)| m == "deepseek-flash"));
-        assert!(all.days.keys().any(|(_, m)| m == "hy4"));
-        assert!(all.days.keys().any(|(_, m)| m == "tencent/hy4"));
-        assert!(all.days.keys().any(|(_, m)| m == "aihubmix/hy4"));
-        // Configured: deepseek, gemini, hy4 (bare or explicitly
-        // AIHubMix-prefixed), qwen move — days, hours and the unpriced
-        // tally alike; claude and tencent's own endpoint stay.
-        let mut all = build();
-        let moved = split_aihubmix_routed(&mut all, true);
-        assert_eq!(
-            names(&moved),
-            "aihubmix/brand-new-model,aihubmix/coding-qwen4-max-preview,aihubmix/hy4,aihubmix/qwen5-new,coding-qwen4-max-preview,deepseek-flash,gemini-4-argon,hy4,qwen3.8-max"
-        );
-        assert_eq!(moved.hours.len(), 9);
-        assert_eq!(moved.unpriced["deepseek-flash"], 1);
-        assert!(all
-            .days
-            .keys()
-            .all(|(_, m)| m == "claude-opus-5-5" || m == "tencent/hy4"));
+    fn claude_mixed_native_and_byok_rows_stay_on_the_card() {
+        let lines = [
+            json!({"type": "assistant", "timestamp": "2026-10-14T12:00:00Z",
+                "requestId": "req_n1", "costUSD": 0.25,
+                "message": {"id": "msg_n1", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100.0, "output_tokens": 10.0}}})
+            .to_string(),
+            json!({"type": "assistant", "timestamp": "2026-10-14T12:01:00Z",
+                "requestId": "req_n2",
+                "message": {"id": "msg_n2", "model": "pane-test-byok-model",
+                    "usage": {"input_tokens": 500.0, "output_tokens": 50.0}}})
+            .to_string(),
+        ];
+        let data = claude_run(&lines);
+        assert_eq!(tokens_sum(&data), 660.0);
+        assert!(data.days.keys().any(|(_, m)| m == "claude-opus-5-5"));
+        assert!(data.days.keys().any(|(_, m)| m == "pane-test-byok-model"));
+        assert_eq!(data.unpriced.get("pane-test-byok-model"), Some(&1));
     }
 
     /// A prefixed Argon spelling on a verified AIHubMix route still
@@ -7136,7 +7065,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_sessions_dirs_dedupes_against_every_earlier_entry() {
+    fn push_unique_dedupes_against_every_earlier_entry() {
         let mut out = Vec::new();
         for d in ["/a", "/b", "/a", "/c", "/b"] {
             push_unique(&mut out, PathBuf::from(d));
@@ -7222,23 +7151,6 @@ mod tests {
     }
 
     #[test]
-    fn split_models_reroutes_minimax_usage() {
-        let mut data = FileData::default();
-        data.days.insert((1000, "claude-fable-5".into()), (5.0, 100.0));
-        data.days.insert((1000, "MiniMax-M3".into()), (0.5, 50.0));
-        data.days.insert((1001, "MiniMax-M2.7".into()), (0.2, 20.0));
-        data.unpriced.insert("MiniMax-Unknown".into(), 3);
-        data.unpriced.insert("mystery-model".into(), 1);
-
-        let mm = split_models(&mut data, "MiniMax");
-        assert_eq!(data.days.len(), 1);
-        assert_eq!(data.unpriced.len(), 1);
-        assert_eq!(mm.days.len(), 2);
-        assert_eq!(mm.days[&(1000, "MiniMax-M3".to_string())], (0.5, 50.0));
-        assert_eq!(mm.unpriced.get("MiniMax-Unknown"), Some(&3));
-    }
-
-    #[test]
     fn build_spend_counts_month_to_date() {
         let today = Local::now().date_naive().num_days_from_ce();
         let month_start = Local::now()
@@ -7290,91 +7202,62 @@ mod tests {
     }
 
     #[test]
-    fn split_models_reroutes_stepfun_usage() {
-        let mut data = FileData::default();
-        data.days.insert((1000, "claude-fable-5".into()), (5.0, 100.0));
-        data.days.insert((1000, "step-3.7-flash".into()), (0.5, 50.0));
-        data.days.insert((1001, "step-3.5-flash".into()), (0.2, 20.0));
-        // The unpublished preview routes by prefix too (stays unpriced ⚠).
-        data.days.insert((1001, "step-5-preview".into()), (0.1, 10.0));
-        // The gateway-prefixed spelling (Claude/Codex logs can carry
-        // `stepfun/step-…`) routes the same — string kept as logged.
-        data.days.insert((1002, "stepfun/step-3.7-flash".into()), (0.3, 30.0));
-        data.days.insert((1002, "STEPFUN/Step-5-preview".into()), (0.4, 40.0));
-        // The token-billed audio-chat family routes too, prefixed or not.
-        data.days.insert((1003, "stepaudio-2.5-chat".into()), (0.6, 60.0));
-        data.days
-            .insert((1003, "stepfun/stepaudio-2.5-chat".into()), (0.7, 70.0));
-        // "step…" alone isn't a StepFun family — unrelated slugs stay.
-        data.days.insert((1003, "stepwise-model".into()), (9.0, 90.0));
-        data.unpriced.insert("step-3.7-flash".into(), 3);
-        data.unpriced.insert("stepfun/step-9-ultra".into(), 2);
-        data.unpriced.insert("mystery-model".into(), 1);
-
-        let sf = split_models_by(&mut data, is_stepfun_model);
-        assert_eq!(data.days.len(), 2);
-        assert_eq!(data.unpriced.len(), 1);
-        assert_eq!(sf.days.len(), 7);
-        assert_eq!(sf.days[&(1000, "step-3.7-flash".to_string())], (0.5, 50.0));
-        assert_eq!(
-            sf.days[&(1002, "stepfun/step-3.7-flash".to_string())],
-            (0.3, 30.0)
-        );
-        assert_eq!(
-            sf.days[&(1002, "STEPFUN/Step-5-preview".to_string())],
-            (0.4, 40.0)
-        );
-        assert_eq!(
-            sf.days[&(1003, "stepaudio-2.5-chat".to_string())],
-            (0.6, 60.0)
-        );
-        assert_eq!(
-            sf.days[&(1003, "stepfun/stepaudio-2.5-chat".to_string())],
-            (0.7, 70.0)
-        );
-        assert_eq!(sf.unpriced.get("step-3.7-flash"), Some(&3));
-        assert_eq!(sf.unpriced.get("stepfun/step-9-ultra"), Some(&2));
-    }
-
-    #[test]
     fn opencode_zero_cost_rows_price_through_the_chain() {
         use providers::opencode::TokenSplit;
-        pricing::seed_price_for_test("pane-test-oc-model", pricing::Price::flat(1.0, 4.0, 0.1, 1.25));
+        pricing::seed_price_for_test("step-pane-test-oc-model", pricing::Price::flat(1.0, 4.0, 0.1, 1.25));
         let split = TokenSplit { input: 1e6, output: 1e6, cache_read: 1e6, cache_write: 1e6 };
         let row = |cost: f64, model: &str, provider: &str| {
             (1_794_857_000_000.0, cost, 2e6, model.to_string(), provider.to_string(), split)
         };
-        let (oc, _, _) = fold_opencode_data([
+        let (oc, _plan) = fold_opencode_data([
             // Go row OpenCode left at $0 → $1 + $4 + $0.10 + $1.25.
-            row(0.0, "pane-test-oc-model", "opencode-go"),
+            row(0.0, "step-pane-test-oc-model", "opencode-go"),
             // A recorded cost always wins.
-            row(0.5, "pane-test-oc-model", "opencode-go"),
+            row(0.5, "step-pane-test-oc-model", "opencode-go"),
             // Free SKUs, Zen, and unknown models keep OpenCode's $0.
-            row(0.0, "pane-test-oc-model-free", "opencode-go"),
-            row(0.0, "pane-test-oc-model", "opencode"),
+            row(0.0, "step-pane-test-oc-model-free", "opencode-go"),
+            row(0.0, "step-pane-test-oc-model", "opencode"),
             row(0.0, "pane-test-oc-unknown", "opencode-go"),
+            // Cache-only rows count too — OpenCode records cache counters
+            // separately; a row whose whole total is cache read/write
+            // still prices ($0.10 + $1.25) and keeps its local total.
+            (1_794_857_000_000.0, 0.0, 2e6, "step-pane-test-oc-model".into(), "opencode-go".into(),
+                TokenSplit { input: 0.0, output: 0.0, cache_read: 1e6, cache_write: 1e6 }),
         ]);
-        assert!((cost_sum(&oc) - (6.35 + 0.5)).abs() < 1e-9, "{}", cost_sum(&oc));
+        assert!((cost_sum(&oc) - (6.35 + 0.5 + 1.35)).abs() < 1e-9, "{}", cost_sum(&oc));
         // Every row still counts its tokens, and nothing is flagged ⚠.
-        assert_eq!(oc.days.values().map(|v| v.1).sum::<f64>(), 10e6);
+        assert_eq!(oc.days.values().map(|v| v.1).sum::<f64>(), 12e6);
         assert!(oc.unpriced.is_empty());
     }
 
+    /// Every provider routed through OpenCode stays on the OpenCode card
+    /// — Go, Zen, aihubmix, openrouter, stepfun and unknown gateways all
+    /// in the SAME source total, recorded and priced dollars both, no
+    /// model wrongly discarded. Only identified `stepfun*-step-plan`
+    /// providers also feed the Step Plan estimate.
     #[test]
-    fn opencode_provider_wins_over_stepfun_prefixed_model() {
-        // An aihubmix-routed row keeps its card even when the model slug
-        // itself would match StepFun — provider overrides stay.
+    fn opencode_all_providers_share_one_source_total() {
         let none = providers::opencode::TokenSplit::default();
-        let (_oc, aihubmix, stepfun) = fold_opencode_data([
+        let (oc, _plan) = fold_opencode_data([
             (1000.0, 1.0, 10.0, "aihubmix/step-3.7-flash".into(), "aihubmix".into(), none),
             (1000.0, 2.0, 20.0, "stepfun/step-3.7-flash".into(), "openrouter".into(), none),
+            (1000.0, 3.0, 30.0, "step-5".into(), "opencode-go".into(), none),
+            (1000.0, 0.0, 40.0, "step-5".into(), "opencode".into(), none),
+            (1000.0, 0.5, 5.0, "custom-model".into(), "stepfun".into(), none),
+            (1000.0, 0.7, 7.0, "k3".into(), "kimi-oauth".into(), none),
         ]);
-        assert_eq!(cost_sum(&aihubmix), 1.0);
-        assert_eq!(cost_sum(&stepfun), 2.0);
-        assert!(stepfun
-            .days
-            .keys()
-            .any(|(_, m)| m == "stepfun/step-3.7-flash"));
+        // 1.0 + 2.0 + 3.0 + 0.5 + 0.7 recorded; the Zen $0 stays $0.
+        assert!((cost_sum(&oc) - 7.2).abs() < 1e-9, "{}", cost_sum(&oc));
+        assert_eq!(oc.days.values().map(|v| v.1).sum::<f64>(), 112.0);
+        for m in [
+            "aihubmix/step-3.7-flash",
+            "stepfun/step-3.7-flash",
+            "step-5",
+            "custom-model",
+            "k3",
+        ] {
+            assert!(oc.days.keys().any(|(_, k)| k == m), "{m}");
+        }
     }
 
     #[test]
@@ -7418,7 +7301,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_and_split_helpers_keep_hours_with_their_days() {
+    fn merge_and_tag_helpers_keep_hours_with_their_days() {
         let now = Utc::now();
         let hour = now.timestamp().div_euclid(3600);
         let mut a = FileData::default();
@@ -7427,15 +7310,6 @@ mod tests {
         add_event(&mut b, now, "claude-fable-5", 2.0, 200.0);
         merge_data(&mut a, b);
         assert_eq!(a.hours.get(&(hour, "claude-fable-5".into())), Some(&(3.0, 300.0)));
-
-        // Family-prefix splits (MiniMax/qwen in Claude logs) move the
-        // model's hour rows to the routed card along with its day rows.
-        let mut c = FileData::default();
-        add_event(&mut c, now, "MiniMax-M2.5", 4.0, 400.0);
-        add_event(&mut c, now, "claude-fable-5", 1.0, 100.0);
-        let moved = split_models(&mut c, "MiniMax");
-        assert_eq!(hours_sum(&moved), (4.0, 400.0));
-        assert_eq!(hours_sum(&c), (1.0, 100.0));
 
         // Pi-style card tags: take_tagged untags hour keys the same way
         // it untags day keys, so the routed card owns those hours.
@@ -7447,13 +7321,143 @@ mod tests {
         assert_eq!(codex.hours.get(&(hour, "gpt-5.5".into())), Some(&(7.0, 700.0)));
         assert_eq!(claude.hours.get(&(hour, "claude-fable-5".into())), Some(&(3.0, 300.0)));
         assert!(p.hours.is_empty());
+    }
 
-        // Kimi-routed rows keep their hours after the prefix peel.
-        let mut k = FileData::default();
-        add_event(&mut k, now, "kimi-oauth/k3", 2.0, 200.0);
-        let kimi = split_kimi_routed(&mut k);
-        assert_eq!(kimi.hours.get(&(hour, "k3".into())), Some(&(2.0, 200.0)));
-        assert!(k.hours.is_empty());
+    /// Step Code is the StepFun host: every tag in its files — plan
+    /// route, PAYG stepfun, aihubmix, an unmapped route — lands on the
+    /// StepFun card once at its own price. Generic pi keeps the tags
+    /// separate, and only `step-plan`-tagged rows (a provider that
+    /// names the plan route itself) feed the Step Plan month estimate —
+    /// never PAYG `stepfun`, the step-model fallback or foreign routes.
+    #[test]
+    fn step_code_rows_all_fold_to_stepfun_once() {
+        // A tagged pool as the scan + per-file cache would produce it:
+        // today, so the plan estimate can count it.
+        let today = Local::now().date_naive().num_days_from_ce();
+        let hour = Utc::now().timestamp().div_euclid(3600);
+        let mut step_code = FileData::default();
+        for (tag, model, cost) in [
+            ("step-plan", "step-5", 2.0),
+            ("stepfun", "step-5", 8.0),
+            ("aihubmix", "aihubmix/step-5", 1.0),
+            ("step-model", "step-3.7-flash", 0.5),
+            ("other", "custom-route-model", 0.25),
+        ] {
+            step_code
+                .days
+                .insert((today, format!("{tag}{PI_SEP}{model}")), (cost, 100.0));
+            step_code
+                .hours
+                .insert((hour, format!("{tag}{PI_SEP}{model}")), (cost, 100.0));
+        }
+        let mut generic = FileData::default();
+        for (tag, model, cost) in [
+            ("claude", "claude-fable-5", 3.0),
+            ("step-plan", "step-5", 4.0),
+            ("stepfun", "step-5", 7.0),
+            ("step-model", "step-3.5-flash", 1.5),
+            ("other", "nvidia-model", 9.0),
+        ] {
+            generic
+                .days
+                .insert((today, format!("{tag}{PI_SEP}{model}")), (cost, 200.0));
+        }
+
+        let (claude, _codex, _mix, stepfun, plan) = pi_fold(step_code, generic);
+        // Step Code: all five rows merged once — including `other`.
+        assert_eq!(tokens_sum(&stepfun), 5.0 * 100.0 + 3.0 * 200.0);
+        assert!(stepfun.days.keys().any(|(_, m)| m == "step-5"));
+        assert!(stepfun.days.keys().any(|(_, m)| m == "aihubmix/step-5"));
+        assert!(stepfun.days.keys().any(|(_, m)| m == "custom-route-model"));
+        assert!(stepfun.days.keys().any(|(_, m)| m == "step-3.7-flash"));
+        assert!(stepfun.days.keys().any(|(_, m)| m == "step-3.5-flash"));
+        // Generic pi: the claude tag kept its own card; `other` dropped.
+        assert_eq!(tokens_sum(&claude), 200.0);
+        assert!(claude.days.keys().all(|(_, m)| m == "claude-fable-5"));
+        // Plan estimate: only identified `step-plan` tags — 2.0 + 4.0;
+        // the PAYG `stepfun` rows (8.0 + 7.0) display but don't count.
+        assert_eq!(plan, 6.0);
+    }
+
+    /// The quota-capacity estimate only counts models that look
+    /// first-party for the two card families with a weekly quota —
+    /// BYOK/foreign traffic stays on the card for spend but is kept out
+    /// of capacity.rs's backing totals. Account-scoped ids (`claude@…`)
+    /// share the family's rule; other families always pass.
+    #[test]
+    fn capacity_model_keeps_quota_estimates_first_party() {
+        for id in ["claude", "claude@acct123"] {
+            assert!(capacity_model(id, "claude-opus-5-5"));
+            assert!(capacity_model(id, "anthropic/claude-opus-5-5"));
+            assert!(capacity_model(id, "Claude-Fable-5"));
+            assert!(!capacity_model(id, "anthropic.claude-3-7"), "Bedrock is foreign");
+            assert!(!capacity_model(id, "MiniMax-M3"));
+            assert!(!capacity_model(id, "qwen3.8-max"));
+            assert!(!capacity_model(id, "step-5"));
+        }
+        for id in ["codex", "codex@acct123"] {
+            assert!(capacity_model(id, "gpt-5.6-sol"));
+            assert!(capacity_model(id, "openai/gpt-5"));
+            assert!(capacity_model(id, "codex-mini-latest"));
+            assert!(capacity_model(id, "o3"));
+            assert!(capacity_model(id, "o4-mini"));
+            assert!(capacity_model(id, "openai/o1-pro"));
+            assert!(!capacity_model(id, "kimi-oauth/k3"));
+            assert!(!capacity_model(id, "step-5"));
+            assert!(!capacity_model(id, "gpt5"), "needs the dash");
+        }
+        // Families without a quota estimate keep every model.
+        for id in ["opencode", "kimi", "stepfun", "grok@x"] {
+            assert!(capacity_model(id, "anything-at-all"));
+        }
+    }
+
+    /// A mixed-model current-hour fixture: displayed dollars/tokens keep
+    /// every model, but the staged hourly backing window_totals (the
+    /// capacity estimate) only counts the first-party ones — for the
+    /// default card and account-scoped ids alike.
+    #[test]
+    fn staged_hours_exclude_non_native_models() {
+        let now = Utc::now();
+        let hour = now.timestamp().div_euclid(3600);
+        let mut data = FileData::default();
+        add_event(&mut data, now, "claude-fable-5", 1.0, 100.0);
+        add_event(&mut data, now, "qwen3.8-max", 2.0, 200.0);
+        add_event(&mut data, now, "step-5", 3.0, 300.0);
+        let sp = build_spend("claude@testcap", "Claude Test", data);
+        // Displayed spend keeps all three models.
+        assert_eq!(sp.today.cost, 6.0);
+        assert_eq!(sp.today.tokens, 600.0);
+        let staged = staged_hours().lock().unwrap();
+        let by_hour = staged.get("claude@testcap").expect("staged");
+        // Only the native model's 100 tokens made the capacity backing.
+        assert_eq!(by_hour.get(&hour), Some(&(1.0, 100.0)));
+    }
+
+    /// The Step Plan estimate reads only identified plan-route rows
+    /// inside the current local month — `stepfun-step-plan` /
+    /// `stepfun-ai-step-plan` providers count (recorded or priced);
+    /// PAYG `stepfun`/`stepfun-ai`, vendor-name `step`, `opencode-go`
+    /// and step-* models on other providers do not.
+    #[test]
+    fn opencode_step_plan_estimate_counts_only_identified_plan_rows() {
+        let none = providers::opencode::TokenSplit::default();
+        let now_ms = Utc::now().timestamp_millis() as f64;
+        let last_month_ms = now_ms - 40.0 * 86_400_000.0;
+        let (oc, plan) = fold_opencode_data([
+            (now_ms, 2.0, 10.0, "step-5".into(), "stepfun-step-plan".into(), none),
+            (now_ms, 1.5, 10.0, "custom".into(), "stepfun-ai-step-plan".into(), none),
+            // PAYG and vendor routes are not plan billing.
+            (now_ms, 5.0, 10.0, "step-5".into(), "stepfun".into(), none),
+            (now_ms, 5.0, 10.0, "step-5".into(), "stepfun-ai".into(), none),
+            (now_ms, 5.0, 10.0, "step-5".into(), "step".into(), none),
+            (now_ms, 3.0, 10.0, "step-5".into(), "opencode-go".into(), none),
+            (now_ms, 4.0, 10.0, "step-5".into(), "openrouter".into(), none),
+            // Plan route but outside the month → excluded.
+            (last_month_ms, 9.0, 10.0, "step-5".into(), "stepfun-step-plan".into(), none),
+        ]);
+        assert_eq!(cost_sum(&oc), 2.0 + 1.5 + 5.0 + 5.0 + 5.0 + 3.0 + 4.0 + 9.0);
+        assert_eq!(plan, 3.5);
     }
 
     /// window_totals: None before the first completed scan, then sums the

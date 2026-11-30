@@ -5,11 +5,12 @@
 //! route) with cumulative token buckets, the app's own cost fields, and
 //! first/last-seen stamps. Hermes can route the same chat through several
 //! backends (MiniMax OAuth, OpenRouter, AihubMix, a custom OpenAI-compatible
-//! URL, …). The spend scanner files MiniMax/OpenRouter rows under those
-//! slices; everything else — including AihubMix, whether Hermes labeled
-//! it `aihubmix` or `custom` pointed at aihubmix.com — stays on the
-//! Hermes card. Hermes records ZERO cost itself, so dollars come from
-//! the shared pricing catalog.
+//! URL, …). Every billing route lands on the Hermes card — the route
+//! only scopes how a row is priced: MiniMax OAuth and AihubMix
+//! (whether Hermes labeled it `aihubmix` or `custom` pointed at
+//! aihubmix.com) price at those providers' own rates, everything else
+//! by its logged model. Hermes records ZERO cost itself, so dollars
+//! come from the shared pricing catalog.
 
 use super::minimax::{file_stamp, FileStamp};
 use super::{Metric, Snapshot};
@@ -169,20 +170,6 @@ fn route_label(provider: &str, base_url: &str) -> String {
         "Custom API".into()
     } else {
         provider.to_string()
-    }
-}
-
-/// Which spend slice a Hermes row belongs to. MiniMax / OpenRouter —
-/// including a custom URL pointed at those hosts — join those cards.
-/// AihubMix (named or custom URL) stays on Hermes.
-pub fn spend_slice(provider: &str, base_url: &str) -> (&'static str, &'static str) {
-    let blob = route_blob(provider, base_url);
-    if blob.contains("minimax") {
-        ("minimax", "MiniMax")
-    } else if blob.contains("openrouter") {
-        ("openrouter", "OpenRouter")
-    } else {
-        ("hermes", "Hermes")
     }
 }
 
@@ -418,24 +405,6 @@ mod tests {
         assert_eq!(route_label("nous-api", ""), "Nous API");
     }
 
-    #[test]
-    fn spend_slice_follows_custom_minimax_and_openrouter_urls() {
-        assert_eq!(spend_slice("minimax-oauth", "").0, "minimax");
-        assert_eq!(spend_slice("openrouter", "").0, "openrouter");
-        assert_eq!(spend_slice("aihubmix", "").0, "hermes");
-        assert_eq!(spend_slice("custom", "https://aihubmix.com/v1").0, "hermes");
-        assert_eq!(
-            spend_slice("custom", "https://api.minimax.io/v1").0,
-            "minimax"
-        );
-        assert_eq!(
-            spend_slice("custom", "https://openrouter.ai/api/v1").0,
-            "openrouter"
-        );
-        assert_eq!(spend_slice("custom", "https://example.com/v1").0, "hermes");
-        assert_eq!(spend_slice("nous-api", "").0, "hermes");
-        assert_eq!(spend_slice("", "").0, "hermes");
-    }
 
     #[test]
     fn aihubmix_glm53_looks_up_the_gateway_sku() {

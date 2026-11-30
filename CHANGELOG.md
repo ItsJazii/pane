@@ -41,6 +41,29 @@
   opening Pane on one after the other placed it by its old size, so the
   bottom ran off the screen. It is now placed for the size it has on the
   monitor it opens on.
+- **Spend belongs to the app that used it, not the vendor that billed
+  it.** Every model a CLI drives — first-party, BYOK, gateway, router —
+  now counts toward that app's own card: step-* and aihubmix/qwen/
+  MiniMax/Kimi rows used inside Claude Code, Codex, OpenCode, Hermes,
+  DeepSeek Harness or Kimi Code stay on their source card, priced by
+  the route that served them. pi and oh-my-pi rows keep landing on the
+  card of the account they billed, and Step Code (StepFun's own CLI)
+  counts fully on the StepFun card.
+- The Claude/Codex weekly-capacity estimates now exclude clearly
+  foreign models — model names alone can't distinguish same-model
+  BYOK, so these remain estimates, never proof of billing.
+- OpenCode message token totals now include the cache read/write
+  counters, so cache-only turns count toward daily spend. Extra
+  OpenCode data dirs that hold ledgers but no Go login now fold their
+  external-provider spend onto the OpenCode card too, without
+  transferring any opencode-go history.
+- Cards with no key but real local spend keep their spend rows visible
+  instead of hiding behind a "not connected" placeholder (local-source
+  cards only).
+- StepFun's Step Plan Credits estimate now only counts log rows on an
+  identified plan route (`stepfun-step-plan`/`stepfun-ai-step-plan`) —
+  pay-as-you-go `stepfun*` routes and inferred step-* model names are
+  left out rather than guessed.
 
 ## 0.5.7 — 2026-11-30
 

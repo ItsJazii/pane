@@ -1556,6 +1556,15 @@ function minimalItemKey(s: Snapshot): string | null {
   return visible[0] ?? null;
 }
 
+/// Local source base ids whose spend comes from app logs on this
+/// machine — a no_credentials quota snapshot may still show that
+/// spend. Raw base ids only, so account-scoped ids (`claude@…`) can
+/// never take the branch.
+const LOCAL_SPEND_CARDS = new Set([
+  "claude", "codex", "opencode", "grok", "devin", "droid", "antigravity",
+  "deepseek", "hermes", "stepfun", "minimax", "kimi", "qwen", "aihubmix",
+]);
+
 function renderCard(s: Snapshot): string {
   const plan = s.plan ? `<span class="plan">${escapeHtml(providerFamily(s.id) === "sub2api" ? displayMetricDetail(s.plan) : s.plan)}</span>` : "";
   const icon = PROVIDER_ICONS[s.id] ?? PROVIDER_ICONS[providerFamily(s.id)] ?? "";
@@ -1563,20 +1572,49 @@ function renderCard(s: Snapshot): string {
 
   let body: string;
   let caret = "";
-  if (s.status === "ok") {
+  // An enabled local-source card with real local spend keeps its spend
+  // rows even when the quota credential is missing — BYOK usage on the
+  // app belongs on its card either way. Only local spend/trend keys
+  // render there (no quota meters to guess at) and the
+  // missing-credentials notice stays visible alongside. `estimated`
+  // entries are excluded: on the Grok card a merged desktop-app export
+  // marks the whole entry remote-derived, which must not surface after
+  // sign-out — pure Grok CLI totals still qualify. The spend shown is
+  // real backend rows — never spendFor's synthetic quiet-month block.
+  const localSpend = lastSpend.find((sp) => sp.id === s.id && !sp.estimated);
+  const keylessSpend =
+    s.status === "no_credentials" &&
+    LOCAL_SPEND_CARDS.has(s.id) &&
+    Boolean(localSpend);
+  if (s.status === "ok" || keylessSpend) {
     const L = providerFamily(s.id) === "sub2api" ? sub2ApiLiveLayout(s.metrics, providerLayout(s.id)) : providerLayout(s.id);
-    const spend = spendFor(s.id);
+    const spend = keylessSpend ? localSpend : spendFor(s.id);
+    const notice = keylessSpend
+      ? `<p class="placeholder">${escapeHtml(s.error ?? t("card.notConnected"))}</p>`
+      : "";
+    const spendKey = (k: string) =>
+      k === TREND_KEY || SPEND_KEYS.some(([label]) => label === k);
     if (config.minimal) {
-      const key = minimalItemKey(s);
-      body = key
+      let key: string | null;
+      if (keylessSpend) {
+        const visibleSpend = L.metricOrder.filter(
+          (k) => !L.hidden.includes(k) && spendKey(k) && canRenderMinimal(s, spend, k),
+        );
+        key = L.starred.find((k) => visibleSpend.includes(k)) ?? visibleSpend[0] ?? null;
+      } else {
+        key = minimalItemKey(s);
+      }
+      body = notice + (key
         ? renderItem(s, spend, key)
-        : `<p class="placeholder">${escapeHtml(s.status)}</p>`;
+        : keylessSpend ? "" : `<p class="placeholder">${escapeHtml(s.status)}</p>`);
     } else {
-      const visible = L.metricOrder.filter((k) => !L.hidden.includes(k));
+      const visible = L.metricOrder.filter(
+        (k) => !L.hidden.includes(k) && (!keylessSpend || spendKey(k)),
+      );
       const always = visible.filter((k) => !L.onDemand.includes(k));
       const onDemand = visible.filter((k) => L.onDemand.includes(k));
 
-      body = always.map((k) => renderItem(s, spend, k)).join("");
+      body = notice + always.map((k) => renderItem(s, spend, k)).join("");
       const onDemandHtml = onDemand.map((k) => renderItem(s, spend, k)).join("");
       if (onDemandHtml.trim()) {
         const anim = L.expanded && animateExpandId === s.id ? " anim" : "";
