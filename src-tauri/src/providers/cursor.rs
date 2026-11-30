@@ -244,50 +244,60 @@ pub async fn snapshot() -> Snapshot {
     }
 }
 
-/// The dashboard's usage-events CSV export — the raw material for Cursor
-/// spend tiles. Cached briefly so live usage shows up within minutes like
-/// every other spend source (the 31-day export is only a few KB); a failed
-/// refetch serves the last good copy instead of blanking the Cursor rows.
-pub async fn fetch_usage_csv() -> Option<String> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(i64, String)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((0, String::new())));
-    let now = chrono::Utc::now().timestamp_millis();
-    if let Ok(c) = cache.lock() {
-        if now - c.0 < 300_000 && !c.1.is_empty() {
-            return Some(c.1.clone());
-        }
-    }
-    // Any failure below falls back to the last good export, however old —
-    // stale spend beats a Cursor card that loses its rows on one bad fetch.
-    let stale = || {
-        cache
-            .lock()
-            .ok()
-            .filter(|c| !c.1.is_empty())
-            .map(|c| c.1.clone())
-    };
+/// One cached export, keyed by the account that fetched it — the cache
+/// must never outlive its sign-in or cross accounts.
+struct CachedExport {
+    subject: String,
+    fetched_ms: i64,
+    csv: String,
+}
 
+/// The cached CSV only when it was fetched for `subject` (and, when
+/// `fresh_after` is given, recently enough). A different account or a
+/// sign-in that can no longer be read never sees the copy.
+fn cached_export(
+    cache: &std::sync::Mutex<Option<CachedExport>>,
+    subject: &str,
+    fresh_after: Option<i64>,
+) -> Option<String> {
+    let guard = cache.lock().ok()?;
+    let c = guard.as_ref()?;
+    (c.subject == subject && fresh_after.map_or(true, |since| c.fetched_ms > since))
+        .then(|| c.csv.clone())
+}
+
+/// Serving any cache needs a readable *current* sign-in for the same
+/// account — the identity check happens before the warm-cache short
+/// circuit, and missing or unreadable identity fails closed instead of
+/// serving another user's rows. The stale fallback only applies to that
+/// same signed-in account after a failed refetch: stale spend still
+/// beats a card that loses its rows on one bad fetch.
+async fn fetch_usage_csv_for(
+    stored: Option<String>,
+    cache: &std::sync::Mutex<Option<CachedExport>>,
+) -> Option<String> {
+    let stored = stored?;
+    let sub = jwt_sub(&stored)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Some(csv) = cached_export(cache, &sub, Some(now - 300_000)) {
+        return Some(csv);
+    }
+    let stale = || cached_export(cache, &sub, None);
     // Prefer a token refreshed by fetch() this run — the stored one may
-    // have expired since Cursor last wrote it.
-    let Some(token) = refreshed_token()
+    // have expired since the app last wrote it — but only when it names
+    // the same account the sign-in on disk does.
+    let token = refreshed_token()
         .lock()
         .ok()
         .and_then(|t| t.clone())
-        .or_else(|| read_login().ok()?.0)
-    else {
-        return stale();
-    };
-    if token.is_empty() {
-        return stale();
-    }
-    let Some(sub) = jwt_sub(&token) else { return stale() };
+        .filter(|t| jwt_sub(t).as_deref() == Some(sub.as_str()))
+        .unwrap_or(stored);
     let user_id = sub.split('|').next_back().unwrap_or(&sub).to_string();
     let cookie = format!("WorkosCursorSessionToken={user_id}%3A%3A{token}");
 
     // The export answers 200-with-empty unless it's given an explicit
     // range; strategy=tokens yields the per-model token columns the spend
-    // parser prices (same query Cursor's dashboard sends).
+    // parser prices (same query the dashboard sends).
     let end = chrono::Utc::now().timestamp_millis();
     let start = end - 31 * 24 * 3_600_000;
     let resp = match http()
@@ -311,9 +321,25 @@ pub async fn fetch_usage_csv() -> Option<String> {
         return stale();
     }
     if let Ok(mut c) = cache.lock() {
-        *c = (now, body.clone());
+        *c = Some(CachedExport {
+            subject: sub,
+            fetched_ms: now,
+            csv: body.clone(),
+        });
     }
     Some(body)
+}
+
+/// The dashboard's usage-events CSV export — the raw material for the
+/// card's spend tiles. Cached briefly so live usage shows up within
+/// minutes like every other spend source (the 31-day export is only a
+/// few KB); a failed refetch serves the last good copy for the same
+/// signed-in account instead of blanking the spend rows.
+pub async fn fetch_usage_csv() -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedExport>>> =
+        std::sync::OnceLock::new();
+    let stored = read_login().ok()?.0;
+    fetch_usage_csv_for(stored, CACHE.get_or_init(Default::default)).await
 }
 
 /// OAuth client id Cursor's own dashboard uses for token refreshes
@@ -1601,6 +1627,44 @@ mod tests {
         let m = grok_bot_metric(&usage).expect("row");
         assert_eq!(m.used_percent, Some(2.0));
         assert_eq!(m.period_ms, Some(7 * 24 * 3_600_000));
+    }
+
+    /// The CSV cache is keyed by the signed-in account's JWT sub: a
+    /// warm or stale copy is only ever served to that same account, and
+    /// no readable sign-in fails closed before any cache or network.
+    #[tokio::test]
+    async fn csv_cache_never_serves_without_the_same_sign_in() {
+        let cache: std::sync::Mutex<Option<CachedExport>> =
+            std::sync::Mutex::new(None);
+        let now = chrono::Utc::now().timestamp_millis();
+        let csv = "id,model,tokens\n1,m,3\n";
+        *cache.lock().unwrap() = Some(CachedExport {
+            subject: "a".into(),
+            fetched_ms: now,
+            csv: csv.into(),
+        });
+
+        // Warm cache but no readable sign-in → fail closed, no fetch.
+        assert!(fetch_usage_csv_for(None, &cache).await.is_none());
+        // Stale copy, still no sign-in → fail closed again.
+        cache.lock().unwrap().as_mut().unwrap().fetched_ms = 0;
+        assert!(fetch_usage_csv_for(None, &cache).await.is_none());
+
+        // The same account's warm copy serves without any fetch.
+        cache.lock().unwrap().as_mut().unwrap().fetched_ms = now;
+        let stored = "e30.eyJzdWIiOiJhIn0.x".to_string(); // {"sub":"a"}
+        assert_eq!(
+            fetch_usage_csv_for(Some(stored), &cache).await.as_deref(),
+            Some(csv)
+        );
+
+        // A stale copy serves only to the same subject…
+        cache.lock().unwrap().as_mut().unwrap().fetched_ms = 0;
+        assert_eq!(cached_export(&cache, "a", None).as_deref(), Some(csv));
+        assert!(cached_export(&cache, "b", None).is_none());
+        // …and a warm copy never crosses accounts either.
+        cache.lock().unwrap().as_mut().unwrap().fetched_ms = now;
+        assert!(cached_export(&cache, "b", Some(now - 300_000)).is_none());
     }
 }
 
