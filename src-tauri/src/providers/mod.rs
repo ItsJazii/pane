@@ -36,7 +36,7 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Metric {
     pub label: String,
-    pub kind: String, // "progress" | "text" | "action" | "resets"
+    pub kind: String, // "progress" | "share" | "text" | "action" | "resets"
     pub used_percent: Option<f64>,
     pub detail: Option<String>,
     pub value: Option<String>,
@@ -67,6 +67,30 @@ impl Metric {
             used_percent: Some(used_percent),
             detail,
             value: None,
+            resets_at: None,
+            period_ms: None,
+            expires: false,
+        }
+    }
+
+    /// A bar that is a breakdown, not a quota: one consumer's share of a
+    /// pool another row already meters ("Grok Build" inside "Weekly").
+    /// Its complement is NOT quota left, so it is its own kind — alerts,
+    /// pacing, the tray number and stars only ever read "progress" rows.
+    /// `value` carries the same figure as text for the local HTTP API.
+    pub fn share(label: &str, used_percent: f64) -> Self {
+        let used = used_percent.clamp(0.0, 100.0);
+        let shown = if used > 0.0 && used < 1.0 {
+            "<1%".to_string()
+        } else {
+            format!("{used:.0}%")
+        };
+        Self {
+            label: label.into(),
+            kind: "share".into(),
+            used_percent: Some(used),
+            detail: None,
+            value: Some(format!("{shown} of the pool")),
             resets_at: None,
             period_ms: None,
             expires: false,

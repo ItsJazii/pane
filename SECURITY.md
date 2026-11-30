@@ -25,6 +25,13 @@ All of the app-side properties below are auditable in this repository — links 
   ([`src-tauri/src/providers/`](src-tauri/src/providers/) — one module per
   provider; see [docs/providers.md](docs/providers.md) for the exact files
   read and endpoints called).
+- **A sealed sign-in is opened in memory only.** The Grok Build desktop
+  app (formerly Cursor) encrypts its saved sign-in under a key Windows
+  DPAPI protects for your user account. Pane unseals it the way the app
+  itself does, for the same Windows user, to read that account's usage
+  ([`src-tauri/src/providers/cursor.rs`](src-tauri/src/providers/cursor.rs)).
+  The unsealed token is never written to disk or logged, and follows
+  the same lane rule: its own vendor's hosts only.
 - **Multi-account discovery widens where credentials are *found*, never
   where they are *sent*.** To support second logins kept via
   `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, Pane scans dot-folders in your home

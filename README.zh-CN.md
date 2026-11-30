@@ -8,9 +8,9 @@
 
 点击托盘图标，就能回答每个 AI 重度用户常遇到的问题：*我的 Claude 会话额度还剩多少？Codex 每周额度何时重置？今天实际花了多少钱？*
 
-Pane 是 [OpenUsage](https://www.openusage.ai/) 的 Windows 版本：一款免费的 AI 套餐用量追踪工具，支持 Claude、Codex、Cursor、Copilot、Kimi、Grok 等 25 个服务商。
+Pane 是 [OpenUsage](https://www.openusage.ai/) 的 Windows 版本：一款免费的 AI 套餐用量追踪工具，支持 Claude、Codex、Grok Build（原 Cursor）、Copilot、Kimi 等 24 个服务商。
 
-**[trypane.xyz](https://trypane.xyz)** · [指南](https://trypane.xyz/guides) · [安装](#安装) · [工作原理](#工作原理) · [服务商（25 个且持续增加）](#服务商25-个且持续增加) · [功能](#功能) · [隐私与安全](#隐私与安全) · [致谢](#致谢)
+**[trypane.xyz](https://trypane.xyz)** · [指南](https://trypane.xyz/guides) · [安装](#安装) · [工作原理](#工作原理) · [服务商（24 个且持续增加）](#服务商24-个且持续增加) · [功能](#功能) · [隐私与安全](#隐私与安全) · [致谢](#致谢)
 
 <img src="docs/promo.png" width="760" alt="Pane：在一个托盘应用中追踪所有 AI 订阅额度，包括按服务商划分的总花费圆环图，以及显示使用进度的额度卡片" />
 
@@ -20,7 +20,7 @@ Pane 是 [OpenUsage](https://www.openusage.ai/) 的 Windows 版本：一款免�
 
 ## 为什么选择 Pane
 
-如果你经常使用 AI 编程工具，可能同时订阅了 Claude Max、ChatGPT/Codex、Copilot、Cursor，以及其他新服务。每项服务都把额度藏在各自的控制台里，计量单位和重置时间也各不相同。往往等到任务进行到一半碰壁时，你才发现额度见底了。
+如果你经常使用 AI 编程工具，可能同时订阅了 Claude Max、ChatGPT/Codex、Copilot、Grok，以及其他新服务。每项服务都把额度藏在各自的控制台里，计量单位和重置时间也各不相同。往往等到任务进行到一半碰壁时，你才发现额度见底了。
 
 Pane 把这些信息集中到系统托盘，每隔几分钟刷新一次，并在额度耗尽前给出消耗速度预警。它最初是 [Robin Ebers](https://github.com/robinebers) 出色的 macOS 应用 [OpenUsage](https://github.com/robinebers/openusage) 的 Windows 重建版本，此后逐步扩展为更全面的 AI 工作流助手。
 
@@ -88,20 +88,19 @@ Pane 是一款轻量的 Tauri v2 应用：Rust 核心负责数据处理，原生
 
 **3. 预测额度消耗。** 对于有重置周期的指标，Pane 会推算：按照当前速度使用，额度能否撑到重置？情况变差时，进度条会变为琥珀色或红色。可选的 Windows 通知会在每个重置周期提示“即将用完”“将会用完”，或在每周额度重置时提示“额度已重置”。
 
-**4. 统计花费。** 你的 CLI 已在本地记录每次请求。Pane 扫描这些日志（Claude、Codex、Grok、OpenCode、Devin CLI、Droid CLI、Antigravity、Cursor CSV、MiniMax CLI、Kimi Code、Qwen Code、pi 编程代理及其 oh-my-pi / Step Code 分支、Hermes 桌面应用），按实时模型单价计费（LiteLLM / models.dev / OpenRouter 与 Pane 自有价格表每天更新；存在未知模型时每小时更新，让新模型的价格能在一小时内被识别；目录尚未收录的模型（如 Claude Fable 5.2）使用 Pane 内置的官方公布价格），绘制今天、昨天和最近 30 天的花费圆环图，并按模型拆分。点击圆环可在金额和 Token 数之间切换。对于固定价格的套餐，这里显示的是按 API 价格计算的*等效费用*，能直观看出订阅的价值。没有公开价格的模型仍会计入实测 Token 数，但不会猜测金额；服务商花费行的 ⚠ 表示实际费用可能高于显示值。
+**4. 统计花费。** 你的 CLI 已在本地记录每次请求。Pane 扫描这些日志（Claude、Codex、Grok、OpenCode、Devin CLI、Droid CLI、Antigravity、Grok Build 用量导出、MiniMax CLI、Kimi Code、Qwen Code、pi 编程代理及其 oh-my-pi / Step Code 分支、Hermes 桌面应用），按实时模型单价计费（LiteLLM / models.dev / OpenRouter 与 Pane 自有价格表每天更新；存在未知模型时每小时更新，让新模型的价格能在一小时内被识别；目录尚未收录的模型（如 Claude Fable 5.2）使用 Pane 内置的官方公布价格），绘制今天、昨天和最近 30 天的花费圆环图，并按模型拆分。点击圆环可在金额和 Token 数之间切换。对于固定价格的套餐，这里显示的是按 API 价格计算的*等效费用*，能直观看出订阅的价值。没有公开价格的模型仍会计入实测 Token 数，但不会猜测金额；服务商花费行的 ⚠ 表示实际费用可能高于显示值。
 
 **5. 数据留在本机。** 上述处理都在你的电脑上完成。无需注册账户，额度、花费和服务商数据不会离开电脑。Pane 只会报告两类匿名的自身信息：更新检查（按国家或地区统计，不存储 IP），以及每日一次的匿名统计（始终开启，应用内没有关闭开关；包括随机 ID、版本、已启用的服务商及请求成功/失败次数，不包含额度数值或错误文本）。完整约定请参阅[隐私与安全](#隐私与安全)。
 
-## 服务商（25 个且持续增加）
+## 服务商（24 个且持续增加）
 
 | 服务商 | Pane 的连接方式 |
 |---|---|
 | Claude（Claude Code） | `%USERPROFILE%\.claude\.credentials.json` + Anthropic 用量 API；支持多账户，每个发现的配置目录登录账户对应一张卡片；附 Cloud 云端会话额度条（按到期日倒数）以及可一键领取的已存速率限制重置额度 |
 | Codex（Codex CLI） | `%USERPROFILE%\.codex\auth.json` + ChatGPT 用量 API，包括重置额度兑换；与 Claude 一样支持多账户；在 Orca 中运行的会话以及从其他电脑同步来的会话目录也计入花费；自 2026-10-06 起，OpenAI 对 ChatGPT 登录免费提供 Auto-review，Pane 按 $0 计 |
-| Cursor | Cursor 本地状态数据库 + 新版用量 RPC；RPC 主机无法访问时，`cursor.com/api/usage-summary` 仍可更新套餐进度条 |
 | OpenCode（Go 套餐） | 官方账户级用量 API（从 `auth.json` 获取 Go Key）；本地 `opencode.db` 用于统计花费* |
 | GitHub Copilot | Copilot 编辑器登录凭据或 GitHub CLI（凭据管理器）+ GitHub API |
-| Grok（Grok CLI） | `%USERPROFILE%\.grok\auth.json` + Grok 账单/订阅 API |
+| Grok（Grok Build、Grok CLI） | 两种登录合并为一张卡片：`%USERPROFILE%\.grok\auth.json` + Grok 账单/订阅 API（每周额度池）；Grok Build 桌面应用（原 Cursor）的本地状态数据库 + 用量 RPC（套餐进度条），RPC 主机无法访问时由 `cursor.com/api/usage-summary` 保持更新 |
 | Devin（Devin CLI） | `%APPDATA%\devin\credentials.toml` + GetUserStatus RPC；本地 CLI 会话记录用于统计花费 |
 | Droid（Factory CLI） | Droid CLI 登录（`~/.factory/auth.v2.keyring`，只读）+ Factory 额度 API；本地 `~/.factory/sessions` 用于统计花费 |
 | MiniMax | API Key（设置、环境变量或 CLI 配置）+ Token 套餐 API |

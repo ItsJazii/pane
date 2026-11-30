@@ -157,7 +157,132 @@ fn config_with_defaults(mut cfg: Value) -> Value {
     obj.entry("widgetLocked").or_insert(json!(false));
     // Extra Codex session folders the user synced in from other machines.
     obj.entry("codexExtraDirs").or_insert(json!([]));
+    fold_cursor_config(obj);
     cfg
+}
+
+/// Cursor became the Grok Build desktop app and shares one card with
+/// Grok. Carry the retired Cursor card's saved choices — on/off, slot,
+/// row order, hidden rows, stars, the tray pin — over to the Grok card.
+/// Idempotent: once no `cursor` reference is left this changes nothing,
+/// so it can run on every config load.
+fn fold_cursor_config(obj: &mut serde_json::Map<String, Value>) {
+    fn has(list: Option<&Value>, id: &str) -> bool {
+        list.and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)))
+    }
+    let layout = obj.get("layout");
+    let layout_has_cursor = layout
+        .and_then(|l| l.pointer("/providers/cursor"))
+        .is_some()
+        || has(layout.and_then(|l| l.get("providerOrder")), "cursor");
+    // A card counts as "was on" only if it was ever shown (it has a
+    // layout slot) and is not switched off — a first-run config lists
+    // every provider as off before any layout exists.
+    let cursor_was_on = layout_has_cursor && !has(obj.get("disabled"), "cursor");
+    let grok_was_off = has(obj.get("disabled"), "grok");
+    // The merged card takes over the Cursor card's saved rows first when
+    // that was the only one of the two in use.
+    let cursor_first = cursor_was_on && grok_was_off;
+
+    if let Some(disabled) = obj.get_mut("disabled").and_then(Value::as_array_mut) {
+        disabled.retain(|v| v.as_str() != Some("cursor"));
+        if cursor_was_on {
+            disabled.retain(|v| v.as_str() != Some("grok"));
+        }
+    }
+
+    if let Some(layout) = obj.get_mut("layout").and_then(Value::as_object_mut) {
+        if let Some(order) = layout.get_mut("providerOrder").and_then(Value::as_array_mut) {
+            let at = |order: &Vec<Value>, id: &str| {
+                order.iter().position(|v| v.as_str() == Some(id))
+            };
+            if let Some(c) = at(order, "cursor") {
+                match at(order, "grok") {
+                    // The card lands in the Cursor card's slot only when
+                    // that card was on and sat earlier in the list.
+                    Some(g) if cursor_was_on && c < g => {
+                        order[c] = json!("grok");
+                        order.remove(g);
+                    }
+                    Some(_) => {
+                        order.remove(c);
+                    }
+                    None => order[c] = json!("grok"),
+                }
+            }
+        }
+        if let Some(providers) = layout.get_mut("providers").and_then(Value::as_object_mut) {
+            if let Some(old) = providers.remove("cursor") {
+                match providers.get_mut("grok") {
+                    Some(grok) => merge_card_layout(grok, &old, cursor_first),
+                    None => {
+                        providers.insert("grok".into(), old);
+                    }
+                }
+            }
+        }
+    }
+
+    if obj
+        .get("pinned")
+        .and_then(|p| p.get("provider"))
+        .and_then(Value::as_str)
+        == Some("cursor")
+    {
+        obj["pinned"]["provider"] = json!("grok");
+    }
+    if let Some(tray) = obj.get_mut("trayProviders").and_then(Value::as_array_mut) {
+        if tray.iter().any(|v| v.as_str() == Some("cursor")) {
+            if tray.iter().any(|v| v.as_str() == Some("grok")) {
+                tray.retain(|v| v.as_str() != Some("cursor"));
+            } else {
+                for v in tray.iter_mut().filter(|v| v.as_str() == Some("cursor")) {
+                    *v = json!("grok");
+                }
+            }
+        }
+    }
+}
+
+/// Union the retired Cursor card's saved layout into the Grok card's:
+/// one card's rows lead, the other's unseen rows follow. Stars stay
+/// capped at the tray strip's two.
+fn merge_card_layout(grok: &mut Value, cursor: &Value, cursor_first: bool) {
+    let list = |v: &Value, key: &str| -> Vec<Value> {
+        v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+    };
+    let (lead, tail) = if cursor_first {
+        (cursor.clone(), grok.clone())
+    } else {
+        (grok.clone(), cursor.clone())
+    };
+    // Rows the leading card already places keep that card's choices
+    // (visible / behind Show more / hidden) — both cards share the spend
+    // rows, and the other card's default must not undo a row the user
+    // moved. The trailing card only decides for rows it alone brings.
+    let lead_rows = list(&lead, "metricOrder");
+    for key in ["metricOrder", "onDemand", "hidden", "starred"] {
+        let mut merged = list(&lead, key);
+        for label in list(&tail, key) {
+            let lead_decides = matches!(key, "onDemand" | "hidden") && lead_rows.contains(&label);
+            if !lead_decides && !merged.contains(&label) {
+                merged.push(label);
+            }
+        }
+        if key == "starred" {
+            merged.truncate(2);
+        }
+        grok[key] = Value::Array(merged);
+    }
+    if cursor_first {
+        if let Some(expanded) = cursor.get("expanded") {
+            grok["expanded"] = expanded.clone();
+        }
+    }
+    if let Some(tucked) = cursor.get("tuckedBonus") {
+        grok["tuckedBonus"] = tucked.clone();
+    }
 }
 
 #[tauri::command]
@@ -1610,6 +1735,9 @@ fn api_key_baseline_ids(provider: &str) -> Vec<String> {
 /// Managed API families disable all their key cards together.
 /// Claude/Codex extra accounts stay independent of the bare family id.
 fn card_is_disabled(id: &str, disabled: &[String]) -> bool {
+    // The Grok Build desktop source ("cursor") has no switch of its own —
+    // it feeds the Grok card and follows that card's toggle.
+    let id = if id == "cursor" { "grok" } else { id };
     if disabled.iter().any(|d| d == id) {
         return true;
     }
@@ -1725,6 +1853,100 @@ fn cached_kimi_ok_from(doc: &Value, now_ms: i64) -> bool {
     }
     let at = doc.pointer("/kimi/at").and_then(Value::as_i64).unwrap_or(0);
     at > 0 && now_ms.saturating_sub(at) <= SNAPSHOT_CACHE_MS
+}
+
+/// Cursor became the Grok Build desktop app (2026-11-30) and bills
+/// through the same subscription as Grok, so one Grok card carries both
+/// sign-ins: the Grok account's weekly pool (`grok`, the CLI login) and
+/// the desktop app's plan bars (`cursor`, its state database). Each
+/// source keeps its own fetch, cache entry and last-good restore; only
+/// the published card is merged. A source without a sign-in contributes
+/// nothing, so a CLI-only or desktop-only PC still gets the one card.
+fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
+    let Some(at) = all.iter().position(|s| s.id == "cursor") else {
+        return;
+    };
+    let mut desktop = all.remove(at);
+    desktop.id = "grok".into();
+    desktop.name = "Grok".into();
+    let Some(grok) = all.iter_mut().find(|s| s.id == "grok") else {
+        all.insert(at, desktop);
+        return;
+    };
+    match (grok.status.as_str(), desktop.status.as_str()) {
+        ("ok", "ok") => {
+            // A free desktop plan next to a Grok subscription: its two
+            // monthly pools are not where this user's usage is counted,
+            // so an untouched one stays off the card.
+            let free_desktop = desktop.plan.as_deref().is_some_and(is_free_plan);
+            let desktop_labels: Vec<String> =
+                desktop.metrics.iter().map(|m| m.label.clone()).collect();
+            let desktop_has = |label: &str| desktop_labels.iter().any(|l| l == label);
+            for m in desktop.metrics {
+                let idle_free_pool = free_desktop
+                    && matches!(m.label.as_str(), "First-party Models" | "Other Models")
+                    && m.used_percent.unwrap_or(0.0) <= 0.0;
+                if !idle_free_pool && !grok.metrics.iter().any(|g| g.label == m.label) {
+                    grok.metrics.push(m);
+                }
+            }
+            // A unified account (the desktop source reports the weekly
+            // pool itself) is one subscription: its plan name is the
+            // plan, and its monthly additional-usage row replaces the
+            // Grok side's bare cap badge.
+            let unified = desktop_has("Weekly");
+            if unified && desktop_has("On-demand") {
+                grok.metrics.retain(|m| m.label != "Extra usage");
+            }
+            grok.plan = if unified {
+                desktop.plan.or(grok.plan.take())
+            } else {
+                merged_grok_plan(grok.plan.take(), desktop.plan)
+            };
+            grok.stale |= desktop.stale;
+            grok.attempt_failed |= desktop.attempt_failed;
+            if grok.warning.is_none() {
+                grok.warning = desktop.warning;
+            }
+            grok.fetched_at = match (grok.fetched_at, desktop.fetched_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        // The Grok account alone: the desktop app is absent, signed out,
+        // or failing with nothing cached to show.
+        ("ok", _) => {}
+        // The desktop app alone carries the card.
+        (_, "ok") => *grok = desktop,
+        ("no_credentials", "no_credentials") => {
+            grok.error = Some(
+                "Grok sign-in not found. Run `grok` in a terminal, or open Grok Build and sign in."
+                    .into(),
+            );
+        }
+        // No Grok account on this PC: the desktop app's error is the
+        // only thing there is to say.
+        ("no_credentials", _) => *grok = desktop,
+        _ => {}
+    }
+}
+
+/// Plan label for the merged card: the Grok plan, plus a paid desktop
+/// plan when the two accounts are still separate ("SuperGrok + Pro"). A
+/// free desktop plan only shows when nothing else does.
+fn merged_grok_plan(grok: Option<String>, desktop: Option<String>) -> Option<String> {
+    match (grok, desktop) {
+        (Some(g), Some(d)) if !is_free_plan(&d) && !g.eq_ignore_ascii_case(&d) => {
+            Some(format!("{g} + {d}"))
+        }
+        (Some(g), _) => Some(g),
+        (None, d) => d,
+    }
+}
+
+/// The desktop app's free plan ("Free" from the API, "Hobby" in the docs).
+fn is_free_plan(plan: &str) -> bool {
+    matches!(plan.to_ascii_lowercase().as_str(), "free" | "hobby")
 }
 
 fn fold_moonshot_into_kimi(all: &mut Vec<providers::Snapshot>) {
@@ -1861,7 +2083,7 @@ async fn fetch_usage(
             "cursor",
             Box::pin(guarded(
                 "cursor".into(),
-                "Cursor".into(),
+                "Grok Build".into(),
                 providers::cursor::snapshot(),
             )),
         ),
@@ -2425,6 +2647,8 @@ async fn fetch_usage(
     // One Kimi card: Session / Weekly / API. Hide the leftover Moonshot
     // wallet card whenever the plan card is actually showing.
     fold_moonshot_into_kimi(&mut all);
+    // One Grok card: the Grok Build desktop source joins the Grok account.
+    fold_cursor_into_grok(&mut all);
 
     // A user may disable a family or key while its request is in flight.
     let publish_cfg = config_with_defaults(load_config());
@@ -2708,6 +2932,7 @@ fn cached_usage() -> Vec<providers::Snapshot> {
         })
         .collect();
     fold_moonshot_into_kimi(&mut out);
+    fold_cursor_into_grok(&mut out);
     out.sort_by(|a, b| a.id.cmp(&b.id));
     httpapi::publish_restored_sub2api(&out);
     out
@@ -2722,11 +2947,13 @@ async fn fetch_spend() -> Vec<spend::ProviderSpend> {
     // Cursor's CSV export needs the async client; fetch it here and hand it
     // to the blocking scan. Unlike every other spend source it's an
     // authenticated NETWORK call, so it honors the disabled toggle the same
-    // way fetch_usage does — a switched-off Cursor makes no requests.
-    let cursor_disabled = config_with_defaults(load_config())
+    // way fetch_usage does — a switched-off Grok card makes no requests.
+    let spend_disabled: Vec<String> = config_with_defaults(load_config())
         .get("disabled")
         .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("cursor")));
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let cursor_disabled = card_is_disabled("cursor", &spend_disabled);
     // CSV is a network call. Don't make the local log walk sit behind it —
     // Codex/Claude appends are the slow part, and they don't need Cursor.
     let csv_task = async {
@@ -2740,12 +2967,21 @@ async fn fetch_spend() -> Vec<spend::ProviderSpend> {
     let (cursor_csv, local) = tokio::join!(csv_task, scan_task);
     let mut result = local.unwrap_or_default();
     if let Some(csv) = cursor_csv {
-        let cursor = spend::cursor_from_csv(&csv);
+        let mut cursor = spend::cursor_from_csv(&csv);
         if spend::provider_spend_has_data(&cursor) {
             if cursor.unpriced > 0 {
                 pricing::note_unpriced();
             }
-            result.push(cursor);
+            // One Grok card: the desktop export joins the CLI's log spend.
+            cursor.estimated = true;
+            match result.iter_mut().find(|sp| sp.id == "grok") {
+                Some(grok) => spend::merge_provider_spend(grok, cursor),
+                None => {
+                    cursor.id = "grok".into();
+                    cursor.name = "Grok".into();
+                    result.push(cursor);
+                }
+            }
         }
     }
     eprintln!(
@@ -3507,6 +3743,27 @@ fn popover_origin(
     )
 }
 
+/// The physical size a window of `size` at scale `from` has at scale
+/// `to` — its logical size is what stays the same across monitors.
+fn size_at_scale(size: tauri::PhysicalSize<u32>, from: f64, to: f64) -> tauri::PhysicalSize<u32> {
+    if !(from > 0.0 && to > 0.0) || (from - to).abs() < 0.001 {
+        return size;
+    }
+    let scale = |v: u32| (f64::from(v) * to / from).round().max(1.0) as u32;
+    tauri::PhysicalSize::new(scale(size.width), scale(size.height))
+}
+
+/// `size` at the target scale, when that is larger than it is now — the
+/// only case worth placing for ahead of the rescale (see toggle_popover).
+fn larger_size_at_scale(
+    size: tauri::PhysicalSize<u32>,
+    from: f64,
+    to: f64,
+) -> Option<tauri::PhysicalSize<u32>> {
+    let scaled = size_at_scale(size, from, to);
+    (scaled.width > size.width || scaled.height > size.height).then_some(scaled)
+}
+
 fn popover_outer_origin(
     click: (i64, i64),
     outer_size: (i64, i64),
@@ -3563,6 +3820,8 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
         .unwrap_or(tauri::PhysicalSize::new(380, 600));
     // The widget reopens wherever the user last dragged it.
     let anchor = !widget::widget_mode();
+    let mut placed_for: Option<tauri::PhysicalSize<u32>> = None;
+    let mut reanchor = None;
     if let Some(monitor) = window
         .monitor_from_point(click.x, click.y)
         .ok()
@@ -3583,20 +3842,68 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
             width: i64::from(area.size.width),
             height: i64::from(area.size.height),
         };
-        let (x, y) = popover_outer_origin(
-            (click.x as i64, click.y as i64),
-            (i64::from(size.width), i64::from(size.height)),
-            rect,
-            work,
-            window_insets(&window, size),
-        );
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-        ));
+        // Places the popover as if it had `size`, with the frame the
+        // window has right now.
+        let popover = window.clone();
+        let place = move |size: tauri::PhysicalSize<u32>| {
+            let current = popover.outer_size().unwrap_or(size);
+            let (x, y) = popover_outer_origin(
+                (click.x as i64, click.y as i64),
+                (i64::from(size.width), i64::from(size.height)),
+                rect,
+                work,
+                window_insets(&popover, current),
+            );
+            let _ = popover.set_position(tauri::PhysicalPosition::new(
+                x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ));
+        };
+        // The window keeps its logical size, so Windows rescales it when
+        // it lands on a monitor with a different DPI — and a window that
+        // straddles two monitors keeps the DPI of the one holding most
+        // of it. So:
+        // 1. Stage it by the size it has now. That puts its whole
+        //    rectangle on the target monitor, whichever way the scale
+        //    differs.
+        place(size);
+        placed_for = Some(size);
+        match window.outer_size() {
+            // 2. The move already rescaled it: place it by its real size.
+            Ok(actual) if actual != size => {
+                place(actual);
+                placed_for = Some(actual);
+            }
+            // 3. Not rescaled yet (that can wait until it is shown), and
+            //    it is about to grow: pre-place it for the larger size,
+            //    or its bottom ends up under the taskbar. Its present,
+            //    smaller rectangle stays on the target monitor. A window
+            //    about to shrink keeps the staged spot — it shrinks
+            //    inside the work area.
+            _ => {
+                if let Some(larger) = larger_size_at_scale(
+                    size,
+                    window.scale_factor().unwrap_or(1.0),
+                    monitor.scale_factor(),
+                ) {
+                    place(larger);
+                    placed_for = Some(larger);
+                }
+            }
+        }
+        reanchor = Some(place);
     }
     let _ = window.show();
     let _ = window.set_focus();
+    // 4. Showing it can be what applies the rescale. If its size is now
+    //    neither the one it came in with nor the one it was placed for,
+    //    tuck it into the corner by its real size. A size still equal to
+    //    the incoming one only means the rescale has not happened yet.
+    if let (Some(place), Ok(actual)) = (reanchor, window.outer_size()) {
+        if actual != size && Some(actual) != placed_for {
+            place(actual);
+        }
+    }
     let _ = window.emit("popover-shown", ());
 }
 
@@ -5784,6 +6091,50 @@ mod tests {
     }
 
     #[test]
+    fn popover_is_placed_for_the_size_it_has_on_the_target_monitor() {
+        use super::{popover_origin, size_at_scale, ScreenRect};
+        let size = |w, h| tauri::PhysicalSize::new(w, h);
+        // Last shown on a 100% monitor, opening on a 125% one.
+        assert_eq!(size_at_scale(size(394, 608), 1.0, 1.25), size(493, 760));
+        assert_eq!(size_at_scale(size(493, 760), 1.25, 1.0), size(394, 608));
+        // Same scale, or a scale the OS did not report: unchanged.
+        assert_eq!(size_at_scale(size(394, 608), 1.25, 1.25), size(394, 608));
+        assert_eq!(size_at_scale(size(394, 608), 0.0, 1.25), size(394, 608));
+
+        // Only a window about to GROW is placed ahead of the rescale. One
+        // about to shrink (250% display onto a 100% one) stays staged by
+        // its present size: placed by the smaller size, most of its still
+        // large rectangle would hang onto the display it came from, and
+        // Windows would never hand it the new DPI.
+        use super::larger_size_at_scale;
+        assert_eq!(larger_size_at_scale(size(394, 608), 1.0, 1.25), Some(size(493, 760)));
+        assert_eq!(larger_size_at_scale(size(985, 1520), 2.5, 1.0), None);
+        assert_eq!(larger_size_at_scale(size(394, 608), 1.25, 1.25), None);
+
+        // The staged spot for that 250% → 100% case: a 1520px window on
+        // a 1080px display with a 48px taskbar starts at the work area's
+        // top, so 1032 of its 1520px are on the target display.
+        let upper = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let upper_work = ScreenRect { x: 0, y: 0, width: 1920, height: 1032 };
+        let (_, staged_y) = popover_origin((1800, 1000), (985, 1520), upper, upper_work);
+        assert_eq!(staged_y, 0);
+
+        // 1920x1080 at 125% with a 60px bottom taskbar. Placed by the
+        // stale 608px height the window's real 760px ran 152px under the
+        // taskbar; placed by the rescaled size it ends at the work area.
+        let monitor = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let work = ScreenRect { x: 0, y: 0, width: 1920, height: 1020 };
+        let scaled = size_at_scale(size(394, 608), 1.0, 1.25);
+        let (_, y) = popover_origin(
+            (1800, 1050),
+            (i64::from(scaled.width), i64::from(scaled.height)),
+            monitor,
+            work,
+        );
+        assert_eq!(y + i64::from(scaled.height), 1020);
+    }
+
+    #[test]
     fn tray_popover_ties_and_oversized_window_have_stable_origin() {
         use super::{popover_origin, ScreenRect};
         let monitor = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
@@ -5832,5 +6183,382 @@ mod tests {
         for px in [[255, 255, 255, 255], [250, 204, 21, 255], [59, 130, 246, 0]] {
             assert_eq!(super::halloween_recolor(&px).as_slice(), px);
         }
+    }
+}
+
+#[cfg(test)]
+mod grok_card_tests {
+    use super::{card_is_disabled, fold_cursor_into_grok, merged_grok_plan};
+    use crate::providers::{Metric, Snapshot};
+
+    fn grok_ok() -> Snapshot {
+        Snapshot::ok(
+            "grok",
+            "Grok",
+            Some("SuperGrok".into()),
+            vec![
+                Metric::progress("Weekly", 12.0, None),
+                Metric::progress("Grok Bot", 3.0, None),
+                Metric::text("Extra usage", "Disabled".into()),
+            ],
+        )
+    }
+
+    fn desktop_ok(plan: &str) -> Snapshot {
+        Snapshot::ok(
+            "cursor",
+            "Grok Build",
+            Some(plan.into()),
+            vec![
+                Metric::progress("First-party Models", 40.0, None),
+                Metric::progress("Other Models", 5.0, None),
+                Metric::progress("Grok Bot", 20.0, None),
+            ],
+        )
+    }
+
+    fn labels(s: &Snapshot) -> Vec<&str> {
+        s.metrics.iter().map(|m| m.label.as_str()).collect()
+    }
+
+    #[test]
+    fn both_sign_ins_make_one_card() {
+        let mut all = vec![
+            Snapshot::ok("claude", "Claude", None, vec![]),
+            desktop_ok("Pro"),
+            grok_ok(),
+        ];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["claude", "grok"]);
+        let card = &all[1];
+        assert_eq!(card.name, "Grok");
+        // The Grok account's rows lead; a label both sources carry keeps
+        // the Grok account's value.
+        assert_eq!(
+            labels(card),
+            ["Weekly", "Grok Bot", "Extra usage", "First-party Models", "Other Models"]
+        );
+        assert_eq!(card.metrics[1].used_percent, Some(3.0));
+        assert_eq!(card.plan.as_deref(), Some("SuperGrok + Pro"));
+    }
+
+    #[test]
+    fn an_untouched_free_desktop_pool_stays_off_a_subscription_card() {
+        let free = |first: f64, other: f64| {
+            Snapshot::ok(
+                "cursor",
+                "Grok Build",
+                Some("Free".into()),
+                vec![
+                    Metric::progress("First-party Models", first, None),
+                    Metric::progress("Other Models", other, None),
+                    Metric::progress("Credits", 0.0, None),
+                ],
+            )
+        };
+        let mut all = vec![grok_ok(), free(0.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Extra usage", "Credits"]);
+
+        // A free pool that has been used is real information.
+        let mut all = vec![grok_ok(), free(4.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert!(labels(&all[0]).contains(&"First-party Models"));
+        assert!(!labels(&all[0]).contains(&"Other Models"));
+
+        // A paid desktop plan always shows its pools, used or not.
+        let mut paid = free(0.0, 0.0);
+        paid.plan = Some("Pro".into());
+        let mut all = vec![grok_ok(), paid];
+        fold_cursor_into_grok(&mut all);
+        assert!(labels(&all[0]).contains(&"First-party Models"));
+
+        // Without a Grok account the free plan's pools are the card.
+        let mut all = vec![Snapshot::no_credentials("grok", "Grok", "x"), free(0.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(labels(&all[0]), ["First-party Models", "Other Models", "Credits"]);
+    }
+
+    #[test]
+    fn a_unified_account_is_one_pool_and_one_plan() {
+        // Unified under The X Subscription: both sign-ins report the same
+        // weekly pool. The desktop source adds only what the Grok side
+        // lacks, and its plan name is the plan.
+        let mut cli = grok_ok();
+        cli.plan = Some("XUltra".into());
+        let desktop = Snapshot::ok(
+            "cursor",
+            "Grok Build",
+            Some("Ultra".into()),
+            vec![
+                Metric::progress("Weekly", 11.0, None),
+                Metric::text("Credits", "$5811".into()),
+                Metric::progress("On-demand", 25.0, Some("$25.00 / $100.00".into())),
+            ],
+        );
+        let mut all = vec![cli, desktop];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Credits", "On-demand"]);
+        assert_eq!(all[0].metrics[0].used_percent, Some(12.0));
+        assert_eq!(all[0].plan.as_deref(), Some("Ultra"));
+    }
+
+    #[test]
+    fn separate_accounts_keep_both_spending_limits() {
+        // A legacy Pro desktop plan has its own on-demand limit; the Grok
+        // account's cap is a different one and must stay on the card.
+        let desktop = Snapshot::ok(
+            "cursor",
+            "Grok Build",
+            Some("Pro".into()),
+            vec![
+                Metric::progress("First-party Models", 40.0, None),
+                Metric::progress("On-demand", 10.0, Some("$5.00 / $50.00".into())),
+            ],
+        );
+        let mut all = vec![grok_ok(), desktop];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(
+            labels(&all[0]),
+            ["Weekly", "Grok Bot", "Extra usage", "First-party Models", "On-demand"]
+        );
+    }
+
+    #[test]
+    fn a_stale_desktop_source_marks_the_card() {
+        let mut desktop = desktop_ok("Free");
+        desktop.stale = true;
+        desktop.warning = Some("Grok Build session expired".into());
+        let mut all = vec![grok_ok(), desktop];
+        fold_cursor_into_grok(&mut all);
+        assert!(all[0].stale);
+        assert_eq!(all[0].warning.as_deref(), Some("Grok Build session expired"));
+        assert_eq!(all[0].plan.as_deref(), Some("SuperGrok"));
+    }
+
+    #[test]
+    fn cli_only_and_desktop_only_still_get_the_card() {
+        // CLI only: the desktop app is not signed in.
+        let mut all = vec![grok_ok(), Snapshot::no_credentials("cursor", "Grok Build", "x")];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Extra usage"]);
+
+        // CLI only, desktop failing with nothing cached.
+        let mut all = vec![grok_ok(), Snapshot::error("cursor", "Grok Build", "boom".into())];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, "ok");
+
+        // Desktop only: no Grok CLI login.
+        let mut all = vec![Snapshot::no_credentials("grok", "Grok", "x"), desktop_ok("Free")];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].id.as_str(), all[0].name.as_str()), ("grok", "Grok"));
+        assert_eq!(all[0].status, "ok");
+        assert_eq!(all[0].plan.as_deref(), Some("Free"));
+        assert_eq!(labels(&all[0]), ["First-party Models", "Other Models", "Grok Bot"]);
+
+        // Desktop only, and the Grok source was not fetched at all.
+        let mut all = vec![desktop_ok("Pro")];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!((all[0].id.as_str(), all[0].name.as_str()), ("grok", "Grok"));
+    }
+
+    #[test]
+    fn no_sign_in_anywhere_is_one_hint() {
+        let mut all = vec![
+            Snapshot::no_credentials("grok", "Grok", "cli hint"),
+            Snapshot::no_credentials("cursor", "Grok Build", "desktop hint"),
+        ];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, "no_credentials");
+        let hint = all[0].error.as_deref().unwrap();
+        assert!(hint.contains("`grok`") && hint.contains("Grok Build"), "{hint}");
+    }
+
+    #[test]
+    fn errors_surface_under_the_grok_card() {
+        // No Grok account: the desktop error is what there is to say.
+        let mut all = vec![
+            Snapshot::no_credentials("grok", "Grok", "x"),
+            Snapshot::error("cursor", "Grok Build", "desktop failed".into()),
+        ];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!((all[0].id.as_str(), all[0].status.as_str()), ("grok", "error"));
+        assert_eq!(all[0].error.as_deref(), Some("desktop failed"));
+
+        // A failing Grok account keeps its own error when the desktop
+        // has nothing either.
+        let mut all = vec![
+            Snapshot::error("grok", "Grok", "cli failed".into()),
+            Snapshot::no_credentials("cursor", "Grok Build", "x"),
+        ];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(all[0].error.as_deref(), Some("cli failed"));
+    }
+
+    #[test]
+    fn plan_label_rules() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(merged_grok_plan(s("SuperGrok"), s("Free")), s("SuperGrok"));
+        assert_eq!(merged_grok_plan(s("SuperGrok"), s("Hobby")), s("SuperGrok"));
+        assert_eq!(merged_grok_plan(s("SuperGrok"), s("Pro")), s("SuperGrok + Pro"));
+        assert_eq!(merged_grok_plan(s("Ultra"), s("ultra")), s("Ultra"));
+        assert_eq!(merged_grok_plan(None, s("Free")), s("Free"));
+        assert_eq!(merged_grok_plan(None, s("Pro")), s("Pro"));
+        assert_eq!(merged_grok_plan(s("SuperGrok"), None), s("SuperGrok"));
+        assert_eq!(merged_grok_plan(None, None), None);
+    }
+
+    #[test]
+    fn the_desktop_source_follows_the_grok_toggle() {
+        let off = vec!["grok".to_string()];
+        assert!(card_is_disabled("cursor", &off));
+        assert!(card_is_disabled("grok", &off));
+        // A leftover "cursor" entry from an old config switches nothing off.
+        let legacy = vec!["cursor".to_string()];
+        assert!(!card_is_disabled("cursor", &legacy));
+        assert!(!card_is_disabled("grok", &legacy));
+    }
+}
+
+#[cfg(test)]
+mod grok_config_fold_tests {
+    use super::config_with_defaults;
+    use serde_json::json;
+
+    fn card(order: &[&str], starred: &[&str]) -> serde_json::Value {
+        json!({ "metricOrder": order, "onDemand": [], "hidden": [], "starred": starred, "expanded": false })
+    }
+
+    #[test]
+    fn a_cursor_card_in_use_becomes_the_grok_card() {
+        // Cursor on, Grok never enabled: the merged card must come up on,
+        // in the Cursor card's slot, with its rows, stars and tray pin.
+        let cfg = config_with_defaults(json!({
+            "disabled": ["grok", "copilot"],
+            "pinned": { "provider": "cursor", "label": "Other Models" },
+            "trayProviders": ["cursor"],
+            "layout": {
+                "providerOrder": ["claude", "cursor", "codex", "grok"],
+                "providers": {
+                    "cursor": {
+                        "metricOrder": ["Cursor Models", "Other Models", "Bonus"],
+                        "onDemand": ["Bonus"], "hidden": [], "starred": ["Other Models"],
+                        "expanded": true, "tuckedBonus": true
+                    },
+                    "grok": card(&["Usage", "Extra usage"], &[]),
+                }
+            }
+        }));
+        assert_eq!(cfg["disabled"], json!(["copilot"]));
+        assert_eq!(cfg["layout"]["providerOrder"], json!(["claude", "grok", "codex"]));
+        assert!(cfg["layout"]["providers"].get("cursor").is_none());
+        let grok = &cfg["layout"]["providers"]["grok"];
+        assert_eq!(
+            grok["metricOrder"],
+            json!(["Cursor Models", "Other Models", "Bonus", "Usage", "Extra usage"])
+        );
+        assert_eq!(grok["onDemand"], json!(["Bonus"]));
+        assert_eq!(grok["starred"], json!(["Other Models"]));
+        assert_eq!(grok["expanded"], json!(true));
+        assert_eq!(grok["tuckedBonus"], json!(true));
+        assert_eq!(cfg["pinned"], json!({ "provider": "grok", "label": "Other Models" }));
+        assert_eq!(cfg["trayProviders"], json!(["grok"]));
+
+        // Running it again changes nothing — and a later "turn Grok off"
+        // is not undone by the fold.
+        let again = config_with_defaults(cfg.clone());
+        assert_eq!(again, cfg);
+        let mut off = cfg;
+        off["disabled"] = json!(["copilot", "grok"]);
+        assert_eq!(config_with_defaults(off)["disabled"], json!(["copilot", "grok"]));
+    }
+
+    #[test]
+    fn both_cards_in_use_keep_the_grok_rows_first() {
+        let cfg = config_with_defaults(json!({
+            "disabled": [],
+            "trayProviders": ["grok", "cursor"],
+            "layout": {
+                "providerOrder": ["grok", "claude", "cursor"],
+                "providers": {
+                    "cursor": card(&["Cursor Models", "Other Models", "Usage Trend"], &["Cursor Models", "Other Models"]),
+                    "grok": card(&["Usage", "Usage Trend"], &["Usage"]),
+                }
+            }
+        }));
+        assert_eq!(cfg["disabled"], json!([]));
+        assert_eq!(cfg["layout"]["providerOrder"], json!(["grok", "claude"]));
+        let grok = &cfg["layout"]["providers"]["grok"];
+        assert_eq!(
+            grok["metricOrder"],
+            json!(["Usage", "Usage Trend", "Cursor Models", "Other Models"])
+        );
+        // Stars stay capped at the tray strip's two.
+        assert_eq!(grok["starred"], json!(["Usage", "Cursor Models"]));
+        assert_eq!(cfg["trayProviders"], json!(["grok"]));
+    }
+
+    #[test]
+    fn shared_rows_keep_the_leading_cards_visibility() {
+        // The user moved Today out of Show more on the Grok card; the
+        // Cursor card still tucks it by default and hides Yesterday. The
+        // Grok card leads, so its choices for the shared rows stand, and
+        // the Cursor card only decides for the rows it alone brings.
+        let cfg = config_with_defaults(json!({
+            "disabled": [],
+            "layout": {
+                "providerOrder": ["grok", "cursor"],
+                "providers": {
+                    "grok": {
+                        "metricOrder": ["Usage", "Today", "Yesterday"],
+                        "onDemand": ["Yesterday"], "hidden": [], "starred": [], "expanded": false
+                    },
+                    "cursor": {
+                        "metricOrder": ["Cursor Models", "Bonus", "Today", "Yesterday"],
+                        "onDemand": ["Bonus", "Today"], "hidden": ["Yesterday"], "starred": [], "expanded": false
+                    },
+                }
+            }
+        }));
+        let grok = &cfg["layout"]["providers"]["grok"];
+        assert_eq!(grok["metricOrder"], json!(["Usage", "Today", "Yesterday", "Cursor Models", "Bonus"]));
+        assert_eq!(grok["onDemand"], json!(["Yesterday", "Bonus"]));
+        assert_eq!(grok["hidden"], json!([]));
+    }
+
+    #[test]
+    fn a_switched_off_cursor_card_never_turns_grok_on() {
+        // Cursor was seen but switched off; Grok off too.
+        let cfg = config_with_defaults(json!({
+            "disabled": ["cursor", "grok"],
+            "layout": {
+                "providerOrder": ["claude", "cursor"],
+                "providers": { "cursor": card(&["Cursor Models"], &[]) }
+            }
+        }));
+        assert_eq!(cfg["disabled"], json!(["grok"]));
+        assert_eq!(cfg["layout"]["providerOrder"], json!(["claude", "grok"]));
+        assert!(cfg["layout"]["providers"].get("cursor").is_none());
+
+        // First run: no layout yet, everything but the starters is off.
+        let first_run = config_with_defaults(json!({ "disabled": ["cursor", "grok", "copilot"] }));
+        assert_eq!(first_run["disabled"], json!(["grok", "copilot"]));
+
+        // Cursor off, Grok on: the card stays on and keeps Grok's slot.
+        let cfg = config_with_defaults(json!({
+            "disabled": ["cursor"],
+            "layout": {
+                "providerOrder": ["cursor", "claude", "grok"],
+                "providers": { "cursor": card(&["Cursor Models"], &[]), "grok": card(&["Usage"], &[]) }
+            }
+        }));
+        assert_eq!(cfg["disabled"], json!([]));
+        assert_eq!(cfg["layout"]["providerOrder"], json!(["claude", "grok"]));
+        assert_eq!(cfg["layout"]["providers"]["grok"]["metricOrder"], json!(["Usage", "Cursor Models"]));
     }
 }
