@@ -3507,6 +3507,16 @@ fn popover_origin(
     )
 }
 
+/// The physical size a window of `size` at scale `from` has at scale
+/// `to` — its logical size is what stays the same across monitors.
+fn size_at_scale(size: tauri::PhysicalSize<u32>, from: f64, to: f64) -> tauri::PhysicalSize<u32> {
+    if !(from > 0.0 && to > 0.0) || (from - to).abs() < 0.001 {
+        return size;
+    }
+    let scale = |v: u32| (f64::from(v) * to / from).round().max(1.0) as u32;
+    tauri::PhysicalSize::new(scale(size.width), scale(size.height))
+}
+
 fn popover_outer_origin(
     click: (i64, i64),
     outer_size: (i64, i64),
@@ -3583,17 +3593,39 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
             width: i64::from(area.size.width),
             height: i64::from(area.size.height),
         };
-        let (x, y) = popover_outer_origin(
-            (click.x as i64, click.y as i64),
-            (i64::from(size.width), i64::from(size.height)),
-            rect,
-            work,
-            window_insets(&window, size),
+        let insets = window_insets(&window, size);
+        let place = |size: tauri::PhysicalSize<u32>| {
+            let (x, y) = popover_outer_origin(
+                (click.x as i64, click.y as i64),
+                (i64::from(size.width), i64::from(size.height)),
+                rect,
+                work,
+                insets,
+            );
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ));
+        };
+        // The window keeps its logical size, so Windows rescales it when
+        // it lands on a monitor with a different DPI. Position it for the
+        // size it will have there: placing a window last shown at 100% on
+        // a 125% screen by its old pixel size left its bottom under the
+        // taskbar.
+        let expected = size_at_scale(
+            size,
+            window.scale_factor().unwrap_or(1.0),
+            monitor.scale_factor(),
         );
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-        ));
+        place(expected);
+        // If the move already rescaled it to something else (rounding),
+        // settle on the real size. A size still equal to the old one only
+        // means the rescale has not been applied yet.
+        if let Ok(actual) = window.outer_size() {
+            if actual != expected && actual != size {
+                place(actual);
+            }
+        }
     }
     let _ = window.show();
     let _ = window.set_focus();
@@ -5781,6 +5813,32 @@ mod tests {
         assert_eq!(popover_origin((20, 950), (380, 600), monitor, left), (48, 350));
         let right = ScreenRect { x: 0, y: 0, width: 1872, height: 1080 };
         assert_eq!(popover_origin((1900, 100), (380, 600), monitor, right), (1492, 0));
+    }
+
+    #[test]
+    fn popover_is_placed_for_the_size_it_has_on_the_target_monitor() {
+        use super::{popover_origin, size_at_scale, ScreenRect};
+        let size = |w, h| tauri::PhysicalSize::new(w, h);
+        // Last shown on a 100% monitor, opening on a 125% one.
+        assert_eq!(size_at_scale(size(394, 608), 1.0, 1.25), size(493, 760));
+        assert_eq!(size_at_scale(size(493, 760), 1.25, 1.0), size(394, 608));
+        // Same scale, or a scale the OS did not report: unchanged.
+        assert_eq!(size_at_scale(size(394, 608), 1.25, 1.25), size(394, 608));
+        assert_eq!(size_at_scale(size(394, 608), 0.0, 1.25), size(394, 608));
+
+        // 1920x1080 at 125% with a 60px bottom taskbar. Placed by the
+        // stale 608px height the window's real 760px ran 152px under the
+        // taskbar; placed by the rescaled size it ends at the work area.
+        let monitor = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let work = ScreenRect { x: 0, y: 0, width: 1920, height: 1020 };
+        let scaled = size_at_scale(size(394, 608), 1.0, 1.25);
+        let (_, y) = popover_origin(
+            (1800, 1050),
+            (i64::from(scaled.width), i64::from(scaled.height)),
+            monitor,
+            work,
+        );
+        assert_eq!(y + i64::from(scaled.height), 1020);
     }
 
     #[test]
