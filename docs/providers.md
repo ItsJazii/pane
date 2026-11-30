@@ -195,9 +195,10 @@ the Grok CLI, or only the desktop app, still gets the card.
   hide otherwise valid usage data.
 - **Shows:** subscription plan; the subscription's shared pool as one
   bar named for its window (**Weekly**; **Monthly** or plain **Usage**
-  for other period types); a **Used by** text row behind Show more that
-  splits that pool by product from `config.productUsage` ("Grok Build
-  9% · Grok Chat 3%", only products that used some); pay-as-you-go cap
+  for other period types); a **Grok Build** bar — the coding product's
+  share of that pool from `config.productUsage`, in the same window; a
+  **Used by** text row behind Show more for the other products that
+  used some of the pool ("Grok Chat 3% · Grok Bot <1%"); pay-as-you-go cap
   badge in dollars (`onDemandCap.val` is cents); **Credits** when
   prepaid credit is left (`prepaidBalance.val`, read as the same cents);
   remaining reset credits; local spend from `~\.grok\logs\`.

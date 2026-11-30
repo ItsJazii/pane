@@ -252,6 +252,7 @@ async fn fetch() -> Result<Snapshot, String> {
         metrics.push(
             Metric::progress(pool_label(&billing), used, None).with_reset(resets_at, period_ms),
         );
+        metrics.extend(grok_build_metric(&billing, resets_at, period_ms));
     } else {
         // Unknown shape: fall back to anything that looks like a meter.
         collect_billing_metrics(&billing, "", &mut metrics);
@@ -397,17 +398,38 @@ fn pool_label(billing: &Value) -> &'static str {
     }
 }
 
+/// Product code of the coding product (desktop app, TUI, cloud agents)
+/// in `config.productUsage`.
+const BUILD_PRODUCT: &str = "GrokBuild";
+
 /// The pool is shared by every product on the subscription;
-/// `config.productUsage` splits the used percent by product (`GrokBuild`,
-/// `GrokChat`, …). One text row behind Show more — "Grok Build 9% · Grok
-/// Chat 3%" — listing only products that used some of it (proto3 omits
-/// zeros). No row while nothing is used.
+/// `config.productUsage` splits the used percent by product. Coding is
+/// what this card is watched for, so **Grok Build** gets its own bar —
+/// its share of the pool, in the pool's window — whenever the account
+/// lists the product (0% when nothing is used; proto3 omits zeros).
+fn grok_build_metric(billing: &Value, resets_at: Option<i64>, period_ms: Option<i64>) -> Option<Metric> {
+    let build = billing
+        .pointer("/config/productUsage")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("product").and_then(Value::as_str) == Some(BUILD_PRODUCT))?;
+    let used = build.get("usagePercent").and_then(Value::as_f64).unwrap_or(0.0);
+    Some(Metric::progress("Grok Build", used.clamp(0.0, 100.0), None).with_reset(resets_at, period_ms))
+}
+
+/// The rest of the split is one text row behind Show more — "Grok Chat
+/// 3% · Grok Bot <1%" — listing the other products that used some of the
+/// pool. No row while none did.
 fn product_split_metric(billing: &Value) -> Option<Metric> {
     let products = billing.pointer("/config/productUsage")?.as_array()?;
     let parts: Vec<String> = products
         .iter()
         .filter_map(|p| {
-            let label = product_label(p.get("product").and_then(Value::as_str)?)?;
+            let code = p.get("product").and_then(Value::as_str)?;
+            if code == BUILD_PRODUCT {
+                return None;
+            }
+            let label = product_label(code)?;
             let used = p.get("usagePercent").and_then(Value::as_f64).filter(|u| *u > 0.0)?;
             let shown = if used < 1.0 {
                 "<1%".to_string()
@@ -752,25 +774,38 @@ mod tests {
     }
 
     #[test]
-    fn product_split_is_one_text_row_of_what_was_used() {
+    fn grok_build_gets_its_own_bar_and_the_rest_one_text_row() {
         let mut billing = rollover_billing();
         billing["config"]["productUsage"] = serde_json::json!([
             { "product": "GrokBuild", "usagePercent": 9.4 },
-            { "product": "GrokChat" },
+            { "product": "GrokChat", "usagePercent": 3.0 },
+            { "product": "GrokImagine" },
             { "product": "GrokBot", "usagePercent": 0.3 },
             { "product": "not a code!", "usagePercent": 5.0 },
         ]);
+        let (resets_at, period_ms) = current_period_window(&billing);
+        let bar = grok_build_metric(&billing, resets_at, period_ms).expect("bar");
+        assert_eq!((bar.label.as_str(), bar.kind.as_str()), ("Grok Build", "progress"));
+        assert_eq!(bar.used_percent, Some(9.4));
+        assert_eq!((bar.resets_at, bar.period_ms), (resets_at, period_ms));
+
         let row = product_split_metric(&billing).expect("row");
         assert_eq!((row.label.as_str(), row.kind.as_str()), ("Used by", "text"));
-        assert_eq!(row.value.as_deref(), Some("Grok Build 9% · Grok Bot <1%"));
+        assert_eq!(row.value.as_deref(), Some("Grok Chat 3% · Grok Bot <1%"));
     }
 
     #[test]
-    fn product_split_stays_hidden_until_something_is_used() {
+    fn an_unused_pool_keeps_the_build_bar_at_zero_and_no_split_row() {
         let mut billing = rollover_billing();
+        // The account does not list products at all: no bar, no row.
+        assert!(grok_build_metric(&billing, None, None).is_none());
         assert!(product_split_metric(&billing).is_none());
         billing["config"]["productUsage"] =
             serde_json::json!([{ "product": "GrokBuild" }, { "product": "GrokChat" }]);
+        assert_eq!(grok_build_metric(&billing, None, None).unwrap().used_percent, Some(0.0));
+        assert!(product_split_metric(&billing).is_none());
+        // Only Build used the pool: its bar says so, the row stays away.
+        billing["config"]["productUsage"][0]["usagePercent"] = Value::from(4.0);
         assert!(product_split_metric(&billing).is_none());
     }
 
