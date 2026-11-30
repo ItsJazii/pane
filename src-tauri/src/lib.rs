@@ -3743,6 +3743,27 @@ fn popover_origin(
     )
 }
 
+/// The physical size a window of `size` at scale `from` has at scale
+/// `to` — its logical size is what stays the same across monitors.
+fn size_at_scale(size: tauri::PhysicalSize<u32>, from: f64, to: f64) -> tauri::PhysicalSize<u32> {
+    if !(from > 0.0 && to > 0.0) || (from - to).abs() < 0.001 {
+        return size;
+    }
+    let scale = |v: u32| (f64::from(v) * to / from).round().max(1.0) as u32;
+    tauri::PhysicalSize::new(scale(size.width), scale(size.height))
+}
+
+/// `size` at the target scale, when that is larger than it is now — the
+/// only case worth placing for ahead of the rescale (see toggle_popover).
+fn larger_size_at_scale(
+    size: tauri::PhysicalSize<u32>,
+    from: f64,
+    to: f64,
+) -> Option<tauri::PhysicalSize<u32>> {
+    let scaled = size_at_scale(size, from, to);
+    (scaled.width > size.width || scaled.height > size.height).then_some(scaled)
+}
+
 fn popover_outer_origin(
     click: (i64, i64),
     outer_size: (i64, i64),
@@ -3799,6 +3820,8 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
         .unwrap_or(tauri::PhysicalSize::new(380, 600));
     // The widget reopens wherever the user last dragged it.
     let anchor = !widget::widget_mode();
+    let mut placed_for: Option<tauri::PhysicalSize<u32>> = None;
+    let mut reanchor = None;
     if let Some(monitor) = window
         .monitor_from_point(click.x, click.y)
         .ok()
@@ -3819,20 +3842,68 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
             width: i64::from(area.size.width),
             height: i64::from(area.size.height),
         };
-        let (x, y) = popover_outer_origin(
-            (click.x as i64, click.y as i64),
-            (i64::from(size.width), i64::from(size.height)),
-            rect,
-            work,
-            window_insets(&window, size),
-        );
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-        ));
+        // Places the popover as if it had `size`, with the frame the
+        // window has right now.
+        let popover = window.clone();
+        let place = move |size: tauri::PhysicalSize<u32>| {
+            let current = popover.outer_size().unwrap_or(size);
+            let (x, y) = popover_outer_origin(
+                (click.x as i64, click.y as i64),
+                (i64::from(size.width), i64::from(size.height)),
+                rect,
+                work,
+                window_insets(&popover, current),
+            );
+            let _ = popover.set_position(tauri::PhysicalPosition::new(
+                x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ));
+        };
+        // The window keeps its logical size, so Windows rescales it when
+        // it lands on a monitor with a different DPI — and a window that
+        // straddles two monitors keeps the DPI of the one holding most
+        // of it. So:
+        // 1. Stage it by the size it has now. That puts its whole
+        //    rectangle on the target monitor, whichever way the scale
+        //    differs.
+        place(size);
+        placed_for = Some(size);
+        match window.outer_size() {
+            // 2. The move already rescaled it: place it by its real size.
+            Ok(actual) if actual != size => {
+                place(actual);
+                placed_for = Some(actual);
+            }
+            // 3. Not rescaled yet (that can wait until it is shown), and
+            //    it is about to grow: pre-place it for the larger size,
+            //    or its bottom ends up under the taskbar. Its present,
+            //    smaller rectangle stays on the target monitor. A window
+            //    about to shrink keeps the staged spot — it shrinks
+            //    inside the work area.
+            _ => {
+                if let Some(larger) = larger_size_at_scale(
+                    size,
+                    window.scale_factor().unwrap_or(1.0),
+                    monitor.scale_factor(),
+                ) {
+                    place(larger);
+                    placed_for = Some(larger);
+                }
+            }
+        }
+        reanchor = Some(place);
     }
     let _ = window.show();
     let _ = window.set_focus();
+    // 4. Showing it can be what applies the rescale. If its size is now
+    //    neither the one it came in with nor the one it was placed for,
+    //    tuck it into the corner by its real size. A size still equal to
+    //    the incoming one only means the rescale has not happened yet.
+    if let (Some(place), Ok(actual)) = (reanchor, window.outer_size()) {
+        if actual != size && Some(actual) != placed_for {
+            place(actual);
+        }
+    }
     let _ = window.emit("popover-shown", ());
 }
 
@@ -6017,6 +6088,50 @@ mod tests {
         assert_eq!(popover_origin((20, 950), (380, 600), monitor, left), (48, 350));
         let right = ScreenRect { x: 0, y: 0, width: 1872, height: 1080 };
         assert_eq!(popover_origin((1900, 100), (380, 600), monitor, right), (1492, 0));
+    }
+
+    #[test]
+    fn popover_is_placed_for_the_size_it_has_on_the_target_monitor() {
+        use super::{popover_origin, size_at_scale, ScreenRect};
+        let size = |w, h| tauri::PhysicalSize::new(w, h);
+        // Last shown on a 100% monitor, opening on a 125% one.
+        assert_eq!(size_at_scale(size(394, 608), 1.0, 1.25), size(493, 760));
+        assert_eq!(size_at_scale(size(493, 760), 1.25, 1.0), size(394, 608));
+        // Same scale, or a scale the OS did not report: unchanged.
+        assert_eq!(size_at_scale(size(394, 608), 1.25, 1.25), size(394, 608));
+        assert_eq!(size_at_scale(size(394, 608), 0.0, 1.25), size(394, 608));
+
+        // Only a window about to GROW is placed ahead of the rescale. One
+        // about to shrink (250% display onto a 100% one) stays staged by
+        // its present size: placed by the smaller size, most of its still
+        // large rectangle would hang onto the display it came from, and
+        // Windows would never hand it the new DPI.
+        use super::larger_size_at_scale;
+        assert_eq!(larger_size_at_scale(size(394, 608), 1.0, 1.25), Some(size(493, 760)));
+        assert_eq!(larger_size_at_scale(size(985, 1520), 2.5, 1.0), None);
+        assert_eq!(larger_size_at_scale(size(394, 608), 1.25, 1.25), None);
+
+        // The staged spot for that 250% → 100% case: a 1520px window on
+        // a 1080px display with a 48px taskbar starts at the work area's
+        // top, so 1032 of its 1520px are on the target display.
+        let upper = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let upper_work = ScreenRect { x: 0, y: 0, width: 1920, height: 1032 };
+        let (_, staged_y) = popover_origin((1800, 1000), (985, 1520), upper, upper_work);
+        assert_eq!(staged_y, 0);
+
+        // 1920x1080 at 125% with a 60px bottom taskbar. Placed by the
+        // stale 608px height the window's real 760px ran 152px under the
+        // taskbar; placed by the rescaled size it ends at the work area.
+        let monitor = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let work = ScreenRect { x: 0, y: 0, width: 1920, height: 1020 };
+        let scaled = size_at_scale(size(394, 608), 1.0, 1.25);
+        let (_, y) = popover_origin(
+            (1800, 1050),
+            (i64::from(scaled.width), i64::from(scaled.height)),
+            monitor,
+            work,
+        );
+        assert_eq!(y + i64::from(scaled.height), 1020);
     }
 
     #[test]
