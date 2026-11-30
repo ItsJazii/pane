@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Cursor and Grok are one Grok card.** Cursor became the Grok Build
+  desktop app and now shares The X Subscription with Grok, so the two
+  cards are merged. The card shows the Grok account's weekly pool and
+  the Grok Build desktop app's plan bars together, and adds up spend
+  from both. It works with either sign-in alone: only the Grok CLI, or
+  only the desktop app. A saved Cursor card's position, row order,
+  hidden rows, stars and tray pin carry over, and the card is on if
+  either old card was. The "Cursor Models" row is now "First-party
+  Models", the name Grok Build uses. In the local API the card is
+  `grok`; `/v1/usage/cursor` still answers with it.
+- **The Grok card splits the weekly pool by product.** New "Grok Build"
+  and "Grok Chat" bars show how much of the shared pool each one used.
+- Links on the card go to the new dashboard at grok.com/dashboard.
+
+### Fixed
+- **Grok Build desktop usage loads again.** The renamed app (Cursor
+  3.32 and later) encrypts its saved sign-in on disk, so Pane showed
+  "session expired" and lost the plan bars and that account's spend.
+  Pane now opens the sign-in the way the app does, in memory, for your
+  Windows user only. When something really is wrong, the message names
+  Grok Build and no longer suggests a re-login that would not help.
+
 ## 0.5.7 — 2026-11-30
 
 ### Added

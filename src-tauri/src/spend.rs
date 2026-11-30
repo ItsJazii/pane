@@ -74,12 +74,50 @@ pub struct ProviderSpend {
     /// StepFun's Step Plan bills a monthly Credit pool with no quota API,
     /// so the card estimates Credits from this number.
     pub month_cost: f64,
+    /// True when part of these dollars comes from an aggregated export
+    /// (the Grok Build desktop usage CSV) rather than per-request logs —
+    /// the card marks the figures as estimates.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl ProviderSpend {
     fn has_data(&self) -> bool {
         self.last30.cost > 0.004 || self.last30.tokens > 0.0 || self.unpriced > 0
     }
+}
+
+/// Fold `other` into `into` — one card fed by two sources (the Grok card:
+/// CLI session logs plus the Grok Build desktop usage export). Windows,
+/// trend, month total and unpriced counts add up; model rows merge by name.
+pub fn merge_provider_spend(into: &mut ProviderSpend, other: ProviderSpend) {
+    fn merge_window(a: &mut Window, b: Window) {
+        a.cost += b.cost;
+        a.tokens += b.tokens;
+        let mut by_model: HashMap<String, (f64, f64)> = HashMap::new();
+        for m in a.models.drain(..).chain(b.models) {
+            let e = by_model.entry(m.model).or_insert((0.0, 0.0));
+            e.0 += m.cost;
+            e.1 += m.tokens;
+        }
+        a.models = finalize_models(by_model, a.cost);
+    }
+    merge_window(&mut into.today, other.today);
+    merge_window(&mut into.yesterday, other.yesterday);
+    merge_window(&mut into.last30, other.last30);
+    for (day, tokens) in into.trend.iter_mut().zip(other.trend) {
+        *day += tokens;
+    }
+    into.unpriced += other.unpriced;
+    for model in other.unpriced_models {
+        if !into.unpriced_models.contains(&model) {
+            into.unpriced_models.push(model);
+        }
+    }
+    into.unpriced_models.sort();
+    into.unpriced_models.truncate(5);
+    into.month_cost += other.month_cost;
+    into.estimated |= other.estimated;
 }
 
 pub fn provider_spend_has_data(sp: &ProviderSpend) -> bool {
@@ -765,6 +803,7 @@ fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -
         unpriced: data.unpriced.values().sum(),
         unpriced_models,
         month_cost: 0.0,
+        estimated: false,
     };
     let mut models: [HashMap<String, (f64, f64)>; 3] =
         [HashMap::new(), HashMap::new(), HashMap::new()];
@@ -7478,5 +7517,47 @@ mod tests {
                 ))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_spend_tests {
+    use super::*;
+
+    #[test]
+    fn two_sources_add_up_on_one_card() {
+        let now = Utc::now();
+        let mut cli = FileData::default();
+        add_event(&mut cli, now, "grok-4.7", 2.0, 1_000.0);
+        let mut desktop = FileData::default();
+        add_event(&mut desktop, now, "grok-4.7", 1.0, 500.0);
+        add_event(&mut desktop, now, "composer-2.5", 3.0, 2_000.0);
+        note_unpriced(&mut desktop, now, "mystery-model", 10.0);
+
+        let mut card = build_spend("grok", "Grok", cli);
+        let mut export = build_spend("cursor", "Cursor", desktop);
+        export.estimated = true;
+        merge_provider_spend(&mut card, export);
+
+        assert_eq!((card.id.as_str(), card.name.as_str()), ("grok", "Grok"));
+        assert!((card.today.cost - 6.0).abs() < 1e-9);
+        assert!((card.last30.cost - 6.0).abs() < 1e-9);
+        assert!((card.last30.tokens - 3_510.0).abs() < 1e-9);
+        assert!((card.month_cost - 6.0).abs() < 1e-9);
+        assert!((card.trend[TREND_DAYS - 1] - 3_510.0).abs() < 1e-9);
+        // Model rows merge by name (the unpriced model's tokens sit in
+        // a zero-dollar "Other" row).
+        let mut rows: Vec<(&str, f64)> = card
+            .today
+            .models
+            .iter()
+            .filter(|m| m.cost > 0.0)
+            .map(|m| (m.model.as_str(), m.cost))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(rows, [("composer-2.5", 3.0), ("grok-4.7", 3.0)]);
+        assert_eq!(card.unpriced, 1);
+        assert_eq!(card.unpriced_models, ["mystery-model"]);
+        assert!(card.estimated);
     }
 }

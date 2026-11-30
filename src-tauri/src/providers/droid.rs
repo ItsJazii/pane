@@ -130,7 +130,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// AES-256-GCM open through Windows CNG. Droid writes a 16-byte IV,
 /// which ring's fixed 12-byte-nonce API cannot take — CNG's
 /// BCRYPT_CHAIN_MODE_GCM accepts any nonce length.
-fn aes_gcm_decrypt(
+pub(super) fn aes_gcm_decrypt(
     key: &[u8],
     iv: &[u8],
     tag: &[u8],
@@ -187,7 +187,7 @@ fn aes_gcm_decrypt(
 
 /// Same one-shot GCM plumbing for writing the refreshed pair back —
 /// Droid's file format, so the write needs the same seal as the read.
-fn aes_gcm_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+pub(super) fn aes_gcm_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     use windows::Win32::Security::Cryptography::*;
     unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();

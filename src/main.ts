@@ -27,7 +27,6 @@ import antigravityIcon from "./assets/providers/antigravity.svg?raw";
 import claudeIcon from "./assets/providers/claude.svg?raw";
 import codexIcon from "./assets/providers/codex.svg?raw";
 import copilotIcon from "./assets/providers/copilot.svg?raw";
-import cursorIcon from "./assets/providers/cursor.svg?raw";
 import devinIcon from "./assets/providers/devin.svg?raw";
 import droidIcon from "./assets/providers/droid.svg?raw";
 import grokIcon from "./assets/providers/grok.svg?raw";
@@ -55,7 +54,6 @@ const PROVIDER_ICONS: Record<string, string> = {
   claude: claudeIcon,
   codex: codexIcon,
   copilot: copilotIcon,
-  cursor: cursorIcon,
   devin: devinIcon,
   droid: droidIcon,
   grok: grokIcon,
@@ -128,6 +126,9 @@ interface ProviderSpend {
   unpriced: number;
   unpriced_models: string[];
   month_cost: number;
+  /// Part of the dollars comes from an aggregated export (the Grok Build
+  /// desktop usage CSV), so the rows read as estimates.
+  estimated?: boolean;
 }
 
 /// How to get each provider signed in again, for the ⚠ Outdated tooltip.
@@ -136,7 +137,6 @@ const RELOGIN_KEYS: Record<string, string> = {
   codex: "stale.relogin.codex",
   grok: "stale.relogin.grok",
   copilot: "stale.relogin.copilot",
-  cursor: "stale.relogin.cursor",
   devin: "stale.relogin.devin",
   droid: "stale.relogin.droid",
   opencode: "stale.relogin.opencode",
@@ -313,7 +313,6 @@ interface TrayStripEntry {
 const ALL_PROVIDERS: [string, string][] = [
   ["claude", "Claude"],
   ["codex", "Codex"],
-  ["cursor", "Cursor"],
   ["opencode", "OpenCode"],
   ["copilot", "Copilot"],
   ["grok", "Grok"],
@@ -355,17 +354,13 @@ const PROVIDER_LINKS: Record<string, { label: string; url: string }[]> = {
     { label: "Status", url: "https://status.openai.com/" },
     { label: "Dashboard", url: "https://chatgpt.com/codex/settings/usage" },
   ],
-  cursor: [
-    { label: "Status", url: "https://status.cursor.com/" },
-    { label: "Dashboard", url: "https://www.cursor.com/dashboard" },
-  ],
   copilot: [
     { label: "Status", url: "https://www.githubstatus.com/" },
     { label: "Dashboard", url: "https://github.com/settings/billing" },
   ],
   grok: [
     { label: "Status", url: "https://status.x.ai" },
-    { label: "Usage", url: "https://grok.com/?_s=usage" },
+    { label: "Dashboard", url: "https://grok.com/dashboard/usage" },
   ],
   devin: [{ label: "Dashboard", url: "https://app.devin.ai/settings/plans" }],
   droid: [
@@ -416,7 +411,6 @@ const PROVIDER_LINKS: Record<string, { label: string; url: string }[]> = {
 const SPEND_COLORS: Record<string, string> = {
   claude: "#de7356", // Anthropic terracotta
   codex: "#3b82f6", // OpenAI royal blue
-  cursor: "var(--spend-cursor)", // brand black, theme-flipped in CSS
   opencode: "#4ade80", // spring green
   copilot: "#8b5cf6", // deep violet
   grok: "#10a37f", // xAI emerald
@@ -803,16 +797,19 @@ function ensureLayout(): void {
   for (const manager of siteKeyManagers) if (manager.foldLayout(layout)) changed = true;
 
   // One-time label migration (Cursor bucket-era rename, 0.4.35): "Auto
-  // usage" → "Cursor Models", "API usage" → "Other Models". Stars, pins,
+  // usage" → "First-party Models", "API usage" → "Other Models". Stars, pins,
   // hidden/on-demand flags and row order carry over — without this, a
   // starred/pinned old row silently loses its setting and the stale label
   // rots in metricOrder forever (no rename migration existed before).
+  // The Cursor card is the Grok card now (Cursor became Grok Build), and
+  // its included pool is called "First-party Models" there.
   const CURSOR_RENAMES: Record<string, string> = {
-    "Auto usage": "Cursor Models",
+    "Auto usage": "First-party Models",
     "API usage": "Other Models",
+    "Cursor Models": "First-party Models",
   };
   for (const [pid, L] of Object.entries(layout.providers)) {
-    if (providerFamily(pid) !== "cursor") continue;
+    if (providerFamily(pid) !== "grok") continue;
     for (const list of [L.metricOrder, L.hidden, L.starred, L.onDemand]) {
       for (const [oldLabel, newLabel] of Object.entries(CURSOR_RENAMES)) {
         const at = list.indexOf(oldLabel);
@@ -920,26 +917,26 @@ function ensureLayout(): void {
   // On bucket-era accounts "Total usage" became a text row — the tray
   // strip and pinned tray number only accept progress metrics, so a
   // star/pin on it would silently vanish. Repoint both to the nearest
-  // equivalent meter, "Cursor Models" (only when the live snapshot
+  // equivalent meter, "First-party Models" (only when the live snapshot
   // confirms the row is text; pre-bucket accounts keep their bar).
-  const cursorSnap = lastSnapshots.find((s) => providerFamily(s.id) === "cursor");
+  const cursorSnap = lastSnapshots.find((s) => providerFamily(s.id) === "grok");
   const totalIsText =
     cursorSnap?.metrics.find((m) => m.label === "Total usage")?.kind === "text";
   if (totalIsText) {
     for (const [pid, L] of Object.entries(layout.providers)) {
-      if (providerFamily(pid) !== "cursor") continue;
+      if (providerFamily(pid) !== "grok") continue;
       const at = L.starred.indexOf("Total usage");
       if (at >= 0) {
-        if (L.starred.includes("Cursor Models")) L.starred.splice(at, 1);
-        else L.starred[at] = "Cursor Models";
+        if (L.starred.includes("First-party Models")) L.starred.splice(at, 1);
+        else L.starred[at] = "First-party Models";
         changed = true;
       }
     }
   }
 
-    if (config.pinned && providerFamily(config.pinned.provider) === "cursor") {
+    if (config.pinned && providerFamily(config.pinned.provider) === "grok") {
     const renamed = CURSOR_RENAMES[config.pinned.label];
-    const to = renamed ?? (totalIsText && config.pinned.label === "Total usage" ? "Cursor Models" : null);
+    const to = renamed ?? (totalIsText && config.pinned.label === "Total usage" ? "First-party Models" : null);
     if (to) {
       config.pinned = { ...config.pinned, label: to };
       void patchConfig({ pinned: config.pinned }).catch(() => {});
@@ -955,7 +952,7 @@ function ensureLayout(): void {
     cursorSnap?.metrics.find((m) => m.label === "Bonus")?.kind === "text";
   if (bonusIsText) {
     for (const [pid, L] of Object.entries(layout.providers)) {
-      if (providerFamily(pid) !== "cursor") continue;
+      if (providerFamily(pid) !== "grok") continue;
       if (!L.tuckedBonus) {
         if (L.metricOrder.includes("Bonus") && !L.onDemand.includes("Bonus")) {
           L.onDemand.push("Bonus");
@@ -971,7 +968,7 @@ function ensureLayout(): void {
     }
     if (
       config.pinned &&
-      providerFamily(config.pinned.provider) === "cursor" &&
+      providerFamily(config.pinned.provider) === "grok" &&
       config.pinned.label === "Bonus"
     ) {
       config.pinned = null;
@@ -1442,10 +1439,11 @@ function renderSpendRow(
   w: SpendWindow,
   sp?: ProviderSpend,
 ): string {
-  // Cursor's CSV aggregates requests, so its dollars are honest estimates.
+  // Grok Build's usage export aggregates requests, so dollars that include
+  // it are honest estimates.
   const text =
     w.tokens > 0 || w.cost > 0.005
-      ? providerId === "cursor"
+      ? sp?.estimated
         ? t("card.tokensEst", { cost: fmtMoney(w.cost), n: fmtTokens(w.tokens) })
         : t("card.tokensPlain", { cost: fmtMoney(w.cost), n: fmtTokens(w.tokens) })
       : t("card.noData");

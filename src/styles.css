@@ -19,10 +19,6 @@
   --accent: #27272a;
   --destructive: #ef4444;
   --chart-blue: #3b82f6;
-  /* Cursor's brand black flips to white on the dark theme (like the Mac
-     ring and our recolored Cursor mark) — pure black vanishes on a dark
-     card. */
-  --spend-cursor: #ececef;
   --radius: 10px;
 
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
@@ -44,7 +40,6 @@
   --primary: #18181b;
   --primary-foreground: #fafafa;
   --accent: #f4f4f5;
-  --spend-cursor: #18181b;
   color-scheme: light;
 }
 

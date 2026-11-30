@@ -118,6 +118,12 @@ origins, dashboard URLs and raw responses. See [providers.md](providers.md).
   stays a separate built-in provider; One/New API values are not folded
   into Total Spend. `https://` is allowed for any valid host; `http://` is
   limited to private, loopback, or link-local IPv4/IPv6 address literals.
+- **A sign-in an app seals on disk**: the Grok Build desktop app
+  (formerly Cursor) encrypts its saved sign-in with a key Windows keeps
+  for your user account (DPAPI). To show that account's usage, Pane opens
+  it the same way the app does — in memory, for this Windows user only.
+  It is never written anywhere and goes only to that vendor's own hosts.
+  See the Grok section of [providers.md](providers.md).
 - **Refreshed OAuth tokens**: written back to the CLIs' own credential
   files so your tools stay signed in — same behavior as the CLIs
   themselves.

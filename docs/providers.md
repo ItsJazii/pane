@@ -136,34 +136,6 @@ guessed dollar amount.
   100%, an "incomplete" mark when it resets first, and a per-week
   history with the observed average on hover.
 
-## Cursor
-
-- **Reads:** Cursor's local state database
-  (`%APPDATA%\Cursor\User\globalStorage\state.vscdb` — read live,
-  read-only; a Temp copy is last-resort only and capped at 64 MB).
-- **Calls:** `api2.cursor.sh` Connect RPCs (`GetCurrentPeriodUsage`,
-  `GetPlanInfo`, `GetCreditGrantsBalance`, `GetSandUsageStatus` — Grok
-  Bot weekly allowance; optional — skipped when the RPC host is
-  unreachable, never delays the card); the dashboard's
-  usage-events CSV export (for spend). `GetCreditGrantsBalance` cents
-  fields may be strings or numbers. A plan name missing from
-  `GetPlanInfo` falls back to `GET cursor.com/api/auth/stripe`
-  (`membershipType`, same `WorkosCursorSessionToken` web cookie). When
-  the RPC host is unreachable or hides `planUsage` (Enterprise/team),
-  `cursor.com/api/usage-summary` (web session cookie) supplies the same
-  plan figures; the pre-2025 request-count endpoint
-  `cursor.com/api/usage` is the last resort and only counts when it
-  reports a real quota.
-- **Shows:** Cursor Models / Other Models bars; a **Credits** progress
-  row when the account has promo grants (`totalCents` vs remaining);
-  a **Bonus** text row behind Show more when `planUsage.bonusSpend` is
-  reported — free provider-sponsored usage, with the pool estimate
-  (derived from `totalPercentUsed`) as context when it is sane; a
-  **Grok Bot** bar (weekly percent used + reset) after Other Models on
-  accounts with an included Grok Bot allowance — hidden for
-  pooled-enterprise / no-allowance accounts; Total usage text on
-  bucket-era personal plans; per-day spend.
-
 ## OpenCode (Go plan)
 
 - **Reads:** the Go key from OpenCode's local credential store: on
@@ -204,7 +176,14 @@ guessed dollar amount.
 - **Calls:** `api.github.com/copilot_internal/user`.
 - **Shows:** credits/quota and plan.
 
-## Grok (Grok CLI)
+## Grok (Grok Build, Grok CLI)
+
+Cursor became the Grok Build desktop app on 2026-11-30 and bills through
+the same subscription as Grok (The X Subscription), so Pane shows one
+**Grok** card fed by two sign-ins. Either one is enough: a PC with only
+the Grok CLI, or only the desktop app, still gets the card.
+
+**The Grok account** (Grok CLI / Grok Build TUI sign-in)
 
 - **Reads:** `%USERPROFILE%\.grok\auth.json`.
 - **Calls:** `cli-chat-proxy.grok.com/v1/billing`,
@@ -214,8 +193,69 @@ guessed dollar amount.
 - **Plan:** prefers `subscription_tier_display` from settings, then maps
   `subscriptionTier` from the user endpoint. Plan lookup failures do not
   hide otherwise valid usage data.
-- **Shows:** subscription plan, weekly pool, pay-as-you-go cap badge,
-  remaining reset credits; local spend from `~\.grok\logs\`.
+- **Shows:** subscription plan; the weekly pool (**Usage**); one bar per
+  product in `config.productUsage` (**Grok Build**, **Grok Chat**, …) —
+  that product's share of the same weekly pool, shown once any product
+  has used some of it; pay-as-you-go cap badge; remaining reset credits;
+  local spend from `~\.grok\logs\`.
+
+**The Grok Build desktop app** (formerly Cursor)
+
+- **Reads:** the app's local state database
+  (`%APPDATA%\Cursor\User\globalStorage\state.vscdb` — read live,
+  read-only; a Temp copy is last-resort only and capped at 64 MB) for
+  its sign-in token. Since the Grok Build rename the app seals that
+  token at rest (`cursor-safe-storage:v1:` — Electron safeStorage:
+  AES-256-GCM under a key in `%APPDATA%\Cursor\Local State` that Windows
+  DPAPI protects for your user account). Pane opens it the way the app
+  itself does, in memory only: nothing is written back, the unsealed
+  token is never stored, and it is sent only to the vendor hosts below.
+  Tokens from older builds, stored unsealed, are read as before.
+- **Calls:** `api2.cursor.sh` Connect RPCs (`GetCurrentPeriodUsage`,
+  `GetPlanInfo`, `GetCreditGrantsBalance`, `GetSandUsageStatus` — Grok
+  Bot weekly allowance; optional — skipped when the RPC host is
+  unreachable, never delays the card); the dashboard's
+  usage-events CSV export (for spend). `GetCreditGrantsBalance` cents
+  fields may be strings or numbers. A plan name missing from
+  `GetPlanInfo` falls back to `GET cursor.com/api/auth/stripe`
+  (`membershipType`, same `WorkosCursorSessionToken` web cookie). When
+  the RPC host is unreachable or hides `planUsage` (Enterprise/team),
+  `cursor.com/api/usage-summary` (web session cookie) supplies the same
+  plan figures; the pre-2025 request-count endpoint
+  `cursor.com/api/usage` is the last resort and only counts when it
+  reports a real quota.
+- **Shows:** on legacy Grok Build plans (Hobby, Pro, Pro+, Ultra, Teams)
+  the two monthly pools, **First-party Models** and **Other Models**; a
+  **Credits** progress row when the account has promo grants
+  (`totalCents` vs remaining); a **Bonus** text row behind Show more
+  when `planUsage.bonusSpend` is reported — free provider-sponsored
+  usage, with the pool estimate (derived from `totalPercentUsed`) as
+  context when it is sane; a **Grok Bot** bar (weekly percent used +
+  reset) after Other Models on accounts with an included Grok Bot
+  allowance — hidden for pooled-enterprise / no-allowance accounts;
+  Total usage text on bucket-era personal plans; per-day spend from the
+  usage export, marked "estimated" because the export aggregates
+  requests.
+
+**How the two combine**
+
+- Rows from the Grok account come first; a row both sources report
+  under the same name is shown once, from the Grok account.
+- The plan label is the Grok plan. A paid desktop plan on a separate
+  account is appended ("SuperGrok + Pro"); a free one is not.
+- Each source keeps its own refresh, cache and last-good data. If one
+  cannot refresh, its rows show the last good numbers and the card is
+  marked outdated; if it has never worked, the other source carries the
+  card alone.
+- Spend from the CLI logs and from the desktop usage export is added
+  together on the card and in Total Spend.
+- One switch in Customize turns the whole card, and both sources' network
+  calls, on or off. A saved Cursor card (position, row order, hidden
+  rows, stars, tray pin) carries over to the Grok card on first launch.
+- Not verified yet: accounts already unified under The X Subscription.
+  Pane has only been run against separate Grok and Grok Build accounts;
+  a unified account should report one shared pool through the Grok
+  account rows.
 
 ## Devin (Devin CLI)
 
