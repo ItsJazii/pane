@@ -1869,8 +1869,15 @@ fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
     };
     match (grok.status.as_str(), desktop.status.as_str()) {
         ("ok", "ok") => {
+            // A free desktop plan next to a Grok subscription: its two
+            // monthly pools are not where this user's usage is counted,
+            // so an untouched one stays off the card.
+            let free_desktop = desktop.plan.as_deref().is_some_and(is_free_plan);
             for m in desktop.metrics {
-                if !grok.metrics.iter().any(|g| g.label == m.label) {
+                let idle_free_pool = free_desktop
+                    && matches!(m.label.as_str(), "First-party Models" | "Other Models")
+                    && m.used_percent.unwrap_or(0.0) <= 0.0;
+                if !idle_free_pool && !grok.metrics.iter().any(|g| g.label == m.label) {
                     grok.metrics.push(m);
                 }
             }
@@ -1907,14 +1914,18 @@ fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
 /// plan when the two accounts are still separate ("SuperGrok + Pro"). A
 /// free desktop plan only shows when nothing else does.
 fn merged_grok_plan(grok: Option<String>, desktop: Option<String>) -> Option<String> {
-    let is_free = |p: &str| matches!(p.to_ascii_lowercase().as_str(), "free" | "hobby");
     match (grok, desktop) {
-        (Some(g), Some(d)) if !is_free(&d) && !g.eq_ignore_ascii_case(&d) => {
+        (Some(g), Some(d)) if !is_free_plan(&d) && !g.eq_ignore_ascii_case(&d) => {
             Some(format!("{g} + {d}"))
         }
         (Some(g), _) => Some(g),
         (None, d) => d,
     }
+}
+
+/// The desktop app's free plan ("Free" from the API, "Hobby" in the docs).
+fn is_free_plan(plan: &str) -> bool {
+    matches!(plan.to_ascii_lowercase().as_str(), "free" | "hobby")
 }
 
 fn fold_moonshot_into_kimi(all: &mut Vec<providers::Snapshot>) {
@@ -6050,7 +6061,7 @@ mod grok_card_tests {
             "Grok",
             Some("SuperGrok".into()),
             vec![
-                Metric::progress("Usage", 12.0, None),
+                Metric::progress("Weekly", 12.0, None),
                 Metric::progress("Grok Bot", 3.0, None),
                 Metric::text("Extra usage", "Disabled".into()),
             ],
@@ -6089,10 +6100,47 @@ mod grok_card_tests {
         // the Grok account's value.
         assert_eq!(
             labels(card),
-            ["Usage", "Grok Bot", "Extra usage", "First-party Models", "Other Models"]
+            ["Weekly", "Grok Bot", "Extra usage", "First-party Models", "Other Models"]
         );
         assert_eq!(card.metrics[1].used_percent, Some(3.0));
         assert_eq!(card.plan.as_deref(), Some("SuperGrok + Pro"));
+    }
+
+    #[test]
+    fn an_untouched_free_desktop_pool_stays_off_a_subscription_card() {
+        let free = |first: f64, other: f64| {
+            Snapshot::ok(
+                "cursor",
+                "Grok Build",
+                Some("Free".into()),
+                vec![
+                    Metric::progress("First-party Models", first, None),
+                    Metric::progress("Other Models", other, None),
+                    Metric::progress("Credits", 0.0, None),
+                ],
+            )
+        };
+        let mut all = vec![grok_ok(), free(0.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Extra usage", "Credits"]);
+
+        // A free pool that has been used is real information.
+        let mut all = vec![grok_ok(), free(4.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert!(labels(&all[0]).contains(&"First-party Models"));
+        assert!(!labels(&all[0]).contains(&"Other Models"));
+
+        // A paid desktop plan always shows its pools, used or not.
+        let mut paid = free(0.0, 0.0);
+        paid.plan = Some("Pro".into());
+        let mut all = vec![grok_ok(), paid];
+        fold_cursor_into_grok(&mut all);
+        assert!(labels(&all[0]).contains(&"First-party Models"));
+
+        // Without a Grok account the free plan's pools are the card.
+        let mut all = vec![Snapshot::no_credentials("grok", "Grok", "x"), free(0.0, 0.0)];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(labels(&all[0]), ["First-party Models", "Other Models", "Credits"]);
     }
 
     #[test]
@@ -6113,7 +6161,7 @@ mod grok_card_tests {
         let mut all = vec![grok_ok(), Snapshot::no_credentials("cursor", "Grok Build", "x")];
         fold_cursor_into_grok(&mut all);
         assert_eq!(all.len(), 1);
-        assert_eq!(labels(&all[0]), ["Usage", "Grok Bot", "Extra usage"]);
+        assert_eq!(labels(&all[0]), ["Weekly", "Grok Bot", "Extra usage"]);
 
         // CLI only, desktop failing with nothing cached.
         let mut all = vec![grok_ok(), Snapshot::error("cursor", "Grok Build", "boom".into())];

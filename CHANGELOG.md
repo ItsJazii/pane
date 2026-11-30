@@ -13,8 +13,12 @@
   either old card was. The "Cursor Models" row is now "First-party
   Models", the name Grok Build uses. In the local API the card is
   `grok`; `/v1/usage/cursor` still answers with it.
-- **The Grok card splits the weekly pool by product.** New "Grok Build"
-  and "Grok Chat" bars show how much of the shared pool each one used.
+- **The Grok pool bar is called "Weekly".** It was the vague "Usage".
+  Stars and the tray pin on it carry over. A new "Used by" row behind
+  Show more says how much of that pool each product used ("Grok Build
+  9% · Grok Chat 3%").
+- On a Grok subscription, the free Grok Build desktop plan's two
+  monthly pools stay off the card while they are untouched.
 - Links on the card go to the new dashboard at grok.com/dashboard.
 
 ### Fixed

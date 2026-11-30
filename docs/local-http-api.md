@@ -36,7 +36,8 @@ Wire format (compatible with the macOS OpenUsage API):
 Cursor and Grok are one card since Cursor became Grok Build: its
 `providerId` is `grok`, and it carries the rows the separate `cursor`
 entry used to (the included pool is now labelled `First-party Models`,
-formerly `Cursor Models`). `/v1/usage/cursor` still answers, with the
+formerly `Cursor Models`). The Grok pool's own line is labelled for its
+window, `Weekly` on current plans, where it used to be `Usage`. `/v1/usage/cursor` still answers, with the
 same `grok` entry, so existing scripts keep working; the list endpoint
 no longer has a `cursor` entry.
 

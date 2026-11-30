@@ -883,6 +883,26 @@ function ensureLayout(): void {
     }
   }
 
+  // The Grok pool row is named for its window now ("Weekly"; it used to
+  // be the vague "Usage"). Rename in place once the live card confirms
+  // the new name, so stars, the tray pin and row order carry over.
+  const grokSnap = lastSnapshots.find((s) => s.id === "grok" && s.status === "ok");
+  const grokPool = grokSnap?.metrics.find((m) => m.label === "Weekly" || m.label === "Monthly")?.label;
+  if (grokPool && !grokSnap?.metrics.some((m) => m.label === "Usage")) {
+    const L = layout.providers.grok;
+    for (const list of L ? [L.metricOrder, L.hidden, L.starred, L.onDemand] : []) {
+      const at = list.indexOf("Usage");
+      if (at < 0) continue;
+      if (list.includes(grokPool)) list.splice(at, 1);
+      else list[at] = grokPool;
+      changed = true;
+    }
+    if (config.pinned?.provider === "grok" && config.pinned.label === "Usage") {
+      config.pinned = { provider: "grok", label: grokPool };
+      void patchConfig({ pinned: config.pinned }).catch(() => {});
+    }
+  }
+
   // The per-credit "Reset credit"/"Reset credit N" rows collapsed into a
   // single "Rate Limit Resets" row. Same shape as CURSOR_RENAMES: the
   // first match is renamed in place (stars/order carry over), later

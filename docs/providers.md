@@ -193,11 +193,12 @@ the Grok CLI, or only the desktop app, still gets the card.
 - **Plan:** prefers `subscription_tier_display` from settings, then maps
   `subscriptionTier` from the user endpoint. Plan lookup failures do not
   hide otherwise valid usage data.
-- **Shows:** subscription plan; the weekly pool (**Usage**); one bar per
-  product in `config.productUsage` (**Grok Build**, **Grok Chat**, …) —
-  that product's share of the same weekly pool, shown once any product
-  has used some of it; pay-as-you-go cap badge; remaining reset credits;
-  local spend from `~\.grok\logs\`.
+- **Shows:** subscription plan; the subscription's shared pool as one
+  bar named for its window (**Weekly**; **Monthly** or plain **Usage**
+  for other period types); a **Used by** text row behind Show more that
+  splits that pool by product from `config.productUsage` ("Grok Build
+  9% · Grok Chat 3%", only products that used some); pay-as-you-go cap
+  badge; remaining reset credits; local spend from `~\.grok\logs\`.
 
 **The Grok Build desktop app** (formerly Cursor)
 
@@ -243,6 +244,10 @@ the Grok CLI, or only the desktop app, still gets the card.
   under the same name is shown once, from the Grok account.
 - The plan label is the Grok plan. A paid desktop plan on a separate
   account is appended ("SuperGrok + Pro"); a free one is not.
+- When the desktop plan is the free one and a Grok account carries the
+  card, an untouched **First-party Models** or **Other Models** pool is
+  left off: that is not where a subscriber's usage is counted. Used
+  pools, paid plans, and desktop-only PCs always show them.
 - Each source keeps its own refresh, cache and last-good data. If one
   cannot refresh, its rows show the last good numbers and the card is
   marked outdated; if it has never worked, the other source carries the
