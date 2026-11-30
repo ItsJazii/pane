@@ -252,7 +252,7 @@ async fn fetch() -> Result<Snapshot, String> {
         metrics.push(
             Metric::progress(pool_label(&billing), used, None).with_reset(resets_at, period_ms),
         );
-        metrics.extend(grok_build_metric(&billing, resets_at, period_ms));
+        metrics.extend(grok_build_metric(&billing));
     } else {
         // Unknown shape: fall back to anything that looks like a meter.
         collect_billing_metrics(&billing, "", &mut metrics);
@@ -405,16 +405,18 @@ const BUILD_PRODUCT: &str = "GrokBuild";
 /// The pool is shared by every product on the subscription;
 /// `config.productUsage` splits the used percent by product. Coding is
 /// what this card is watched for, so **Grok Build** gets its own bar —
-/// its share of the pool, in the pool's window — whenever the account
-/// lists the product (0% when nothing is used; proto3 omits zeros).
-fn grok_build_metric(billing: &Value, resets_at: Option<i64>, period_ms: Option<i64>) -> Option<Metric> {
+/// its share of the pool — whenever the account lists the product (0%
+/// when nothing is used; proto3 omits zeros). It is a share row, not a
+/// quota: Chat can empty the pool while Build's share stays small, so
+/// "left", pacing and alerts stay on the pool bar alone.
+fn grok_build_metric(billing: &Value) -> Option<Metric> {
     let build = billing
         .pointer("/config/productUsage")?
         .as_array()?
         .iter()
         .find(|p| p.get("product").and_then(Value::as_str) == Some(BUILD_PRODUCT))?;
     let used = build.get("usagePercent").and_then(Value::as_f64).unwrap_or(0.0);
-    Some(Metric::progress("Grok Build", used.clamp(0.0, 100.0), None).with_reset(resets_at, period_ms))
+    Some(Metric::share("Grok Build", used))
 }
 
 /// The rest of the split is one text row behind Show more — "Grok Chat
@@ -783,11 +785,13 @@ mod tests {
             { "product": "GrokBot", "usagePercent": 0.3 },
             { "product": "not a code!", "usagePercent": 5.0 },
         ]);
-        let (resets_at, period_ms) = current_period_window(&billing);
-        let bar = grok_build_metric(&billing, resets_at, period_ms).expect("bar");
-        assert_eq!((bar.label.as_str(), bar.kind.as_str()), ("Grok Build", "progress"));
+        let bar = grok_build_metric(&billing).expect("bar");
+        // A share of the pool, not a second quota: no window of its own,
+        // and a kind that alerts, pacing and the tray never read.
+        assert_eq!((bar.label.as_str(), bar.kind.as_str()), ("Grok Build", "share"));
         assert_eq!(bar.used_percent, Some(9.4));
-        assert_eq!((bar.resets_at, bar.period_ms), (resets_at, period_ms));
+        assert_eq!(bar.value.as_deref(), Some("9% of the pool"));
+        assert_eq!((bar.resets_at, bar.period_ms), (None, None));
 
         let row = product_split_metric(&billing).expect("row");
         assert_eq!((row.label.as_str(), row.kind.as_str()), ("Used by", "text"));
@@ -798,11 +802,11 @@ mod tests {
     fn an_unused_pool_keeps_the_build_bar_at_zero_and_no_split_row() {
         let mut billing = rollover_billing();
         // The account does not list products at all: no bar, no row.
-        assert!(grok_build_metric(&billing, None, None).is_none());
+        assert!(grok_build_metric(&billing).is_none());
         assert!(product_split_metric(&billing).is_none());
         billing["config"]["productUsage"] =
             serde_json::json!([{ "product": "GrokBuild" }, { "product": "GrokChat" }]);
-        assert_eq!(grok_build_metric(&billing, None, None).unwrap().used_percent, Some(0.0));
+        assert_eq!(grok_build_metric(&billing).unwrap().used_percent, Some(0.0));
         assert!(product_split_metric(&billing).is_none());
         // Only Build used the pool: its bar says so, the row stays away.
         billing["config"]["productUsage"][0]["usagePercent"] = Value::from(4.0);

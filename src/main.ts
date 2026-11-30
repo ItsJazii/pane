@@ -74,7 +74,7 @@ const PROVIDER_ICONS: Record<string, string> = {
 
 interface Metric {
   label: string;
-  kind: string; // "progress" | "text" | "action" | "resets"
+  kind: string; // "progress" | "share" | "text" | "action" | "resets"
   used_percent: number | null;
   detail: string | null;
   value: string | null;
@@ -706,7 +706,7 @@ function defaultProviderLayout(s: Snapshot | undefined, spend: ProviderSpend | u
     if (order.includes(m.label)) continue; // one row per label
     order.push(m.label);
     // Used stays on the card: unlimited One/New API keys have no bar.
-    if (s && providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.label !== "Used") onDemand.push(m.label);
+    if (s && providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used") onDemand.push(m.label);
   }
   // Balance-only providers (Moonshot, DeepSeek…) have no progress rows at
   // all — tucking everything would leave an empty card with a floating
@@ -1076,12 +1076,12 @@ function ensureLayout(): void {
           // One-off: Grok Bot belongs right after the "Other Models"
           // bucket bar — the spot a fresh layout gives it.
           L.metricOrder.splice(otherModelsAt + 1, 0, m.label);
-        } else if (m.kind === "progress" && trendAt >= 0) {
+        } else if ((m.kind === "progress" || m.kind === "share") && trendAt >= 0) {
           L.metricOrder.splice(trendAt, 0, m.label);
         } else {
           L.metricOrder.push(m.label);
         }
-        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.label !== "Used") L.onDemand.push(m.label);
+        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used") L.onDemand.push(m.label);
         changed = true;
       }
       // Do not yank an existing progress row out of Show more or shuffle
@@ -1268,6 +1268,25 @@ function parseResetCredits(m: Metric): ResetCredit[] | null {
 }
 
 function renderMetric(m: Metric, providerId: string): string {
+  // A share of a pool another row meters (Grok Build inside Weekly). It
+  // is a breakdown, not a quota: its complement is not "left", so the row
+  // has no left/used flip, no pace and no reset of its own.
+  if (m.kind === "share" && m.used_percent !== null) {
+    const used = clampPercent(m.used_percent);
+    const shown = used > 0 && used < 1 ? "<1" : String(Math.round(used));
+    return `
+      <div class="metric" data-mkey="${escapeHtml(`${providerId}:${m.label}`)}">
+        <div class="metric-head">
+          <span class="metric-label">${escapeHtml(displayMetricLabel(m.label))}</span>
+        </div>
+        <div class="bar">
+          <div class="fill" style="width:${used}%"></div>
+        </div>
+        <div class="metric-foot">
+          <span class="left-val">${escapeHtml(t("card.pctOfPool", { n: shown }))}</span>
+        </div>
+      </div>`;
+  }
   if (m.kind === "progress" && m.used_percent !== null) {
     // An expiring credit past its deadline is dead — a stale/restored
     // snapshot can outlive resets_at, so render it fully gone rather

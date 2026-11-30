@@ -249,18 +249,24 @@ fn fold_cursor_config(obj: &mut serde_json::Map<String, Value>) {
 /// one card's rows lead, the other's unseen rows follow. Stars stay
 /// capped at the tray strip's two.
 fn merge_card_layout(grok: &mut Value, cursor: &Value, cursor_first: bool) {
+    let list = |v: &Value, key: &str| -> Vec<Value> {
+        v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+    };
+    let (lead, tail) = if cursor_first {
+        (cursor.clone(), grok.clone())
+    } else {
+        (grok.clone(), cursor.clone())
+    };
+    // Rows the leading card already places keep that card's choices
+    // (visible / behind Show more / hidden) — both cards share the spend
+    // rows, and the other card's default must not undo a row the user
+    // moved. The trailing card only decides for rows it alone brings.
+    let lead_rows = list(&lead, "metricOrder");
     for key in ["metricOrder", "onDemand", "hidden", "starred"] {
-        let list = |v: &Value| -> Vec<Value> {
-            v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
-        };
-        let (lead, tail) = if cursor_first {
-            (list(cursor), list(grok))
-        } else {
-            (list(grok), list(cursor))
-        };
-        let mut merged = lead;
-        for label in tail {
-            if !merged.contains(&label) {
+        let mut merged = list(&lead, key);
+        for label in list(&tail, key) {
+            let lead_decides = matches!(key, "onDemand" | "hidden") && lead_rows.contains(&label);
+            if !lead_decides && !merged.contains(&label) {
                 merged.push(label);
             }
         }
@@ -1889,7 +1895,7 @@ fn fold_cursor_into_grok(all: &mut Vec<providers::Snapshot>) {
             // plan, and its monthly additional-usage row replaces the
             // Grok side's bare cap badge.
             let unified = desktop_has("Weekly");
-            if desktop_has("On-demand") {
+            if unified && desktop_has("On-demand") {
                 grok.metrics.retain(|m| m.label != "Extra usage");
             }
             grok.plan = if unified {
@@ -6184,6 +6190,27 @@ mod grok_card_tests {
     }
 
     #[test]
+    fn separate_accounts_keep_both_spending_limits() {
+        // A legacy Pro desktop plan has its own on-demand limit; the Grok
+        // account's cap is a different one and must stay on the card.
+        let desktop = Snapshot::ok(
+            "cursor",
+            "Grok Build",
+            Some("Pro".into()),
+            vec![
+                Metric::progress("First-party Models", 40.0, None),
+                Metric::progress("On-demand", 10.0, Some("$5.00 / $50.00".into())),
+            ],
+        );
+        let mut all = vec![grok_ok(), desktop];
+        fold_cursor_into_grok(&mut all);
+        assert_eq!(
+            labels(&all[0]),
+            ["Weekly", "Grok Bot", "Extra usage", "First-party Models", "On-demand"]
+        );
+    }
+
+    #[test]
     fn a_stale_desktop_source_marks_the_card() {
         let mut desktop = desktop_ok("Free");
         desktop.stale = true;
@@ -6359,6 +6386,34 @@ mod grok_config_fold_tests {
         // Stars stay capped at the tray strip's two.
         assert_eq!(grok["starred"], json!(["Usage", "Cursor Models"]));
         assert_eq!(cfg["trayProviders"], json!(["grok"]));
+    }
+
+    #[test]
+    fn shared_rows_keep_the_leading_cards_visibility() {
+        // The user moved Today out of Show more on the Grok card; the
+        // Cursor card still tucks it by default and hides Yesterday. The
+        // Grok card leads, so its choices for the shared rows stand, and
+        // the Cursor card only decides for the rows it alone brings.
+        let cfg = config_with_defaults(json!({
+            "disabled": [],
+            "layout": {
+                "providerOrder": ["grok", "cursor"],
+                "providers": {
+                    "grok": {
+                        "metricOrder": ["Usage", "Today", "Yesterday"],
+                        "onDemand": ["Yesterday"], "hidden": [], "starred": [], "expanded": false
+                    },
+                    "cursor": {
+                        "metricOrder": ["Cursor Models", "Bonus", "Today", "Yesterday"],
+                        "onDemand": ["Bonus", "Today"], "hidden": ["Yesterday"], "starred": [], "expanded": false
+                    },
+                }
+            }
+        }));
+        let grok = &cfg["layout"]["providers"]["grok"];
+        assert_eq!(grok["metricOrder"], json!(["Usage", "Today", "Yesterday", "Cursor Models", "Bonus"]));
+        assert_eq!(grok["onDemand"], json!(["Yesterday", "Bonus"]));
+        assert_eq!(grok["hidden"], json!([]));
     }
 
     #[test]

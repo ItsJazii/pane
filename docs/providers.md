@@ -196,7 +196,10 @@ the Grok CLI, or only the desktop app, still gets the card.
 - **Shows:** subscription plan; the subscription's shared pool as one
   bar named for its window (**Weekly**; **Monthly** or plain **Usage**
   for other period types); a **Grok Build** bar — the coding product's
-  share of that pool from `config.productUsage`, in the same window; a
+  share of that pool from `config.productUsage`. It is a breakdown, not
+  a second quota (Chat can empty the pool while Build's share is small),
+  so it reads "N% of the pool" and has no "left", pace, alert, star or
+  tray number — those stay on the pool bar; a
   **Used by** text row behind Show more for the other products that
   used some of the pool ("Grok Chat 3% · Grok Bot <1%"); pay-as-you-go cap
   badge in dollars (`onDemandCap.val` is cents); **Credits** when

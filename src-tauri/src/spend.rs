@@ -79,6 +79,12 @@ pub struct ProviderSpend {
     /// the card marks the figures as estimates.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub estimated: bool,
+    /// Per-model (cost, tokens) of today / yesterday / last 30 days
+    /// BEFORE small models are grouped into "Other" — kept so two sources
+    /// can be merged by model name and grouped once (merge_provider_spend).
+    /// Never serialized.
+    #[serde(skip)]
+    raw_models: [HashMap<String, (f64, f64)>; 3],
 }
 
 impl ProviderSpend {
@@ -89,35 +95,39 @@ impl ProviderSpend {
 
 /// Fold `other` into `into` — one card fed by two sources (the Grok card:
 /// CLI session logs plus the Grok Build desktop usage export). Windows,
-/// trend, month total and unpriced counts add up; model rows merge by name.
+/// trend, month total and unpriced counts add up. Model rows merge from
+/// each source's UNGROUPED per-model totals and are grouped into "Other"
+/// once, on the combined window — merging the already-grouped lists would
+/// lose a model one source had folded into its own "Other".
 pub fn merge_provider_spend(into: &mut ProviderSpend, other: ProviderSpend) {
-    fn merge_window(a: &mut Window, b: Window) {
-        a.cost += b.cost;
-        a.tokens += b.tokens;
-        let mut by_model: HashMap<String, (f64, f64)> = HashMap::new();
-        for m in a.models.drain(..).chain(b.models) {
-            let e = by_model.entry(m.model).or_insert((0.0, 0.0));
-            e.0 += m.cost;
-            e.1 += m.tokens;
+    let ProviderSpend { today, yesterday, last30, trend, unpriced, unpriced_models, month_cost, estimated, raw_models, .. } = other;
+    for ((window, add), (raw, add_raw)) in [&mut into.today, &mut into.yesterday, &mut into.last30]
+        .into_iter()
+        .zip([today, yesterday, last30])
+        .zip(into.raw_models.iter_mut().zip(raw_models))
+    {
+        window.cost += add.cost;
+        window.tokens += add.tokens;
+        for (model, (cost, tokens)) in add_raw {
+            let e = raw.entry(model).or_insert((0.0, 0.0));
+            e.0 += cost;
+            e.1 += tokens;
         }
-        a.models = finalize_models(by_model, a.cost);
+        window.models = finalize_models(raw.clone(), window.cost);
     }
-    merge_window(&mut into.today, other.today);
-    merge_window(&mut into.yesterday, other.yesterday);
-    merge_window(&mut into.last30, other.last30);
-    for (day, tokens) in into.trend.iter_mut().zip(other.trend) {
+    for (day, tokens) in into.trend.iter_mut().zip(trend) {
         *day += tokens;
     }
-    into.unpriced += other.unpriced;
-    for model in other.unpriced_models {
+    into.unpriced += unpriced;
+    for model in unpriced_models {
         if !into.unpriced_models.contains(&model) {
             into.unpriced_models.push(model);
         }
     }
     into.unpriced_models.sort();
     into.unpriced_models.truncate(5);
-    into.month_cost += other.month_cost;
-    into.estimated |= other.estimated;
+    into.month_cost += month_cost;
+    into.estimated |= estimated;
 }
 
 pub fn provider_spend_has_data(sp: &ProviderSpend) -> bool {
@@ -804,6 +814,7 @@ fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -
         unpriced_models,
         month_cost: 0.0,
         estimated: false,
+        raw_models: Default::default(),
     };
     let mut models: [HashMap<String, (f64, f64)>; 3] =
         [HashMap::new(), HashMap::new(), HashMap::new()];
@@ -836,6 +847,7 @@ fn build_spend(id: impl Into<String>, name: impl Into<String>, data: FileData) -
         }
     }
 
+    sp.raw_models = models.clone();
     let [m0, m1, m2] = models;
     sp.today.models = finalize_models(m0, sp.today.cost);
     sp.yesterday.models = finalize_models(m1, sp.yesterday.cost);
@@ -7523,6 +7535,33 @@ mod tests {
 #[cfg(test)]
 mod merge_spend_tests {
     use super::*;
+
+    #[test]
+    fn a_model_grouped_by_one_source_is_still_counted_by_name() {
+        // "shared" is $2 of a $100 CLI window — below the naming
+        // threshold there, so the CLI's own list folds it into "Other" —
+        // and $8 of a $20 desktop window. The card must show $10.
+        let now = Utc::now();
+        let mut cli = FileData::default();
+        add_event(&mut cli, now, "big", 98.0, 1_000.0);
+        add_event(&mut cli, now, "shared", 2.0, 10.0);
+        let mut desktop = FileData::default();
+        add_event(&mut desktop, now, "other-big", 12.0, 500.0);
+        add_event(&mut desktop, now, "shared", 8.0, 40.0);
+
+        let mut card = build_spend("grok", "Grok", cli);
+        assert!(
+            !card.today.models.iter().any(|m| m.model == "shared"),
+            "precondition: the CLI source alone groups it"
+        );
+        merge_provider_spend(&mut card, build_spend("cursor", "Cursor", desktop));
+
+        let shared = card.today.models.iter().find(|m| m.model == "shared").expect("named row");
+        assert!((shared.cost - 10.0).abs() < 1e-9);
+        assert!((shared.tokens - 50.0).abs() < 1e-9);
+        let total: f64 = card.today.models.iter().map(|m| m.cost).sum();
+        assert!((total - 120.0).abs() < 1e-9 && (card.today.cost - 120.0).abs() < 1e-9);
+    }
 
     #[test]
     fn two_sources_add_up_on_one_card() {

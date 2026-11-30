@@ -1007,6 +1007,17 @@ async fn summary_fetch(token: &str) -> Result<Snapshot, String> {
 }
 
 fn summary_snapshot(doc: &Value) -> Option<Snapshot> {
+    // A unified account's weekly pool is not in this report (its plan
+    // block is the monthly dollar budget). Building the legacy rows from
+    // it would show pools the account does not have — no card from here;
+    // the RPC error surfaces and the last good card stays.
+    if doc
+        .get("membershipType")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("unified_"))
+    {
+        return None;
+    }
     let individual = doc.get("individualUsage").filter(|v| v.is_object());
     let team = doc.get("teamUsage").filter(|v| v.is_object());
     // A disabled individual plan is "no personal meter", not "no card".
@@ -1707,6 +1718,27 @@ mod unified_account_tests {
         assert_eq!(unified_metrics(&plan_usage(), CYCLE, None, None).len(), 1);
         // No percent at all: nothing to show.
         assert!(unified_metrics(&json!({}), CYCLE, None, None).is_empty());
+    }
+
+    #[test]
+    fn the_rest_fallback_paints_no_legacy_rows_for_a_unified_account() {
+        // Upstream's unified usage-summary fixture: a monthly dollar
+        // budget, no weekly pool.
+        let doc = json!({
+            "billingCycleEnd": "2026-12-01T00:00:00.000Z", "billingCycleStart": "2026-11-01T00:00:00.000Z",
+            "isUnlimited": false,
+            "individualUsage": {
+                "onDemand": { "enabled": false, "limit": null, "remaining": null, "used": 0 },
+                "plan": { "enabled": true, "limit": 55395, "remaining": 55395, "used": 0 }
+            },
+            "limitType": "user", "membershipType": "unified_ultra", "teamUsage": {}
+        });
+        assert!(super::summary_snapshot(&doc).is_none());
+        // The same report for a legacy plan still builds its card.
+        let mut legacy = doc;
+        legacy["membershipType"] = json!("ultra");
+        legacy["individualUsage"]["plan"]["autoPercentUsed"] = json!(10.0);
+        assert!(super::summary_snapshot(&legacy).is_some());
     }
 
     #[test]
