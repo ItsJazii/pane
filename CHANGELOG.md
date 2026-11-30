@@ -11,6 +11,9 @@
   so installs on 0.5.2 or newer pick them up without an app update.
   Older releases fetch the upstream supplement instead and would need
   an update.
+  The free window is Devin's offer for self-serve plans. Pane cannot
+  tell an enterprise plan apart, so it shows the same $0.00 estimate
+  there even though Devin charges for that usage.
 
 ### Security
 - **Updated two bundled libraries with published advisories (#347).** `url`
