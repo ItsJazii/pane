@@ -6188,6 +6188,9 @@ mod tests {
         assert_eq!(devin_model("swe-1-7-lightning"), "swe-1-7-lightning");
         assert_eq!(devin_model("swe-2-max-lightning-fast"), "swe-2-max-lightning");
         assert_eq!(devin_model("swe-2-flash-high"), "swe-2-flash");
+        assert_eq!(devin_model("swe-2-1-max"), "swe-2-1");
+        assert_eq!(devin_model("swe-2-1-xhigh"), "swe-2-1");
+        assert_eq!(devin_model("swe-2-1-max-lightning"), "swe-2-1-max-lightning");
     }
 
     /// Devin review regression: `devin_model` used to strip `-fast` from

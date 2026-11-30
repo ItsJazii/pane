@@ -236,7 +236,14 @@ guessed dollar amount.
   $0.50 / $2.50 / $0.20 (Lightning $2.50 / $12.50 / $1.00); SWE-2 and
   SWE-2 Flash are free ($0.00, no ⚠); SWE-2 Max Lightning $1 / $5 /
   $0.10 cache read at its promo rate. Devin's `-fast` mode on these
-  models bills at the same card, not a 2× fast tier.
+  models bills at the same card, not a 2× fast tier. SWE-2.1 comes
+  from Pane's price feed, following Devin's published schedule: free
+  through Dec 8, 2026 (Pacific time), $0.50 / $2.50 / $0.05 cache read
+  through Jan 30, 2027, then $2 / $10 / $0.20. SWE-2.1 Ultrafast
+  (logged as `swe-2-1-…-lightning`) is $5 / $25 / $0.50 cache read and
+  is never part of that offer. The free window is Devin's self-serve
+  offer; Pane cannot tell an enterprise plan apart, so enterprise users
+  see the free estimate during it even though Devin charges them.
 
 ## Droid (Factory)
 

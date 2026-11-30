@@ -3373,7 +3373,46 @@ mod tests {
             s.alias_rules.len(),
             doc["alias_rules"].as_array().unwrap().len()
         );
-        assert!(s.dated_pricing.is_empty());
+        assert_eq!(
+            s.dated_pricing.len(),
+            doc["dated_pricing"].as_array().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn shipped_feed_prices_swe_2_1() {
+        let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../pricing/supplement.json")).unwrap();
+        let mut s = super::Store::default();
+        super::apply_supplement(&mut s, &doc);
+        let card = |p: super::Price| (p.input, p.output, p.cache_read, p.cache_write);
+
+        // The resolved card is the list rate, with or without an effort tail.
+        for slug in ["swe-2-1", "swe-2-1-low", "swe-2-1-xhigh", "swe-2-1-max"] {
+            let p = super::resolve(&s, slug, 0).unwrap_or_else(|| panic!("{slug} did not price"));
+            assert_eq!(card(p), (2.0, 10.0, 0.2, 2.0), "{slug}");
+        }
+        // Ultrafast: Devin's `-lightning` tail, effort before it.
+        for slug in ["swe-2-1-lightning", "swe-2-1-low-lightning", "swe-2-1-max-lightning"] {
+            let p = super::resolve(&s, slug, 0).unwrap_or_else(|| panic!("{slug} did not price"));
+            assert_eq!(card(p), (5.0, 25.0, 0.5, 5.0), "{slug}");
+        }
+
+        // Free through Dec 8 Pacific, discounted through Jan 30 Pacific,
+        // then no dated card — the list rate above applies.
+        let dated = |slug: &str, at: &str| super::feed_dated_card(&s, slug, ms(at)).map(card);
+        for slug in ["swe-2-1", "swe-2-1-max"] {
+            assert_eq!(dated(slug, "2026-11-25T12:00:00Z"), Some((0.0, 0.0, 0.0, 0.0)), "{slug}");
+            assert_eq!(dated(slug, "2026-12-09T07:59:59Z"), Some((0.0, 0.0, 0.0, 0.0)), "{slug}");
+            assert_eq!(dated(slug, "2026-12-09T08:00:00Z"), Some((0.5, 2.5, 0.05, 0.5)), "{slug}");
+            assert_eq!(dated(slug, "2027-01-31T07:59:59Z"), Some((0.5, 2.5, 0.05, 0.5)), "{slug}");
+            assert_eq!(dated(slug, "2027-01-31T08:00:00Z"), None, "{slug}");
+        }
+        // Ultrafast is not part of the offer.
+        for slug in ["swe-2-1-lightning", "swe-2-1-max-lightning"] {
+            assert_eq!(dated(slug, "2026-11-25T12:00:00Z"), None, "{slug}");
+        }
     }
 
     // ---------- Gemini 4 Carbon dated card ----------
