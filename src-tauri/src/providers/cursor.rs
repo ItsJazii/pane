@@ -1737,23 +1737,28 @@ mod tests {
         );
 
         // Cache expired: a refreshed token for the SAME account is
-        // trusted — the cookie carries b_new — and a failed fetch
-        // serves B's last-good export, not nothing.
+        // trusted — the cookie carries b_new — and a failed or blank
+        // fetch serves B's last-good export without replacing it.
         cache.lock().unwrap().as_mut().unwrap().fetched_ms = 0;
-        let got = fetch_usage_csv_for(
-            Some(b.into()),
-            Some(b_new.into()),
-            &cache,
-            |cookie| {
-                assert_eq!(
-                    cookie,
-                    format!("WorkosCursorSessionToken=b%3A%3A{b_new}")
-                );
-                std::future::ready(None)
-            },
-        )
-        .await;
-        assert_eq!(got.as_deref(), Some("b export"));
+        for response in [None, Some(String::new()), Some(" \r\n\t".to_owned())] {
+            let got = fetch_usage_csv_for(
+                Some(b.into()),
+                Some(b_new.into()),
+                &cache,
+                |cookie| {
+                    assert_eq!(
+                        cookie,
+                        format!("WorkosCursorSessionToken=b%3A%3A{b_new}")
+                    );
+                    std::future::ready(response)
+                },
+            )
+            .await;
+            assert_eq!(got.as_deref(), Some("b export"));
+            let guard = cache.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!((entry.csv.as_str(), entry.fetched_ms), ("b export", 0));
+        }
     }
 }
 
