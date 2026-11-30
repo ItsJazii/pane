@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **The popover no longer opens with its bottom under the taskbar.** On a
+  PC with two monitors at different display scales (say 100% and 125%),
+  opening Pane on one after the other placed it by its old size, so the
+  bottom ran off the screen. It is now placed for the size it has on the
+  monitor it opens on.
+
 ## 0.5.7 — 2026-11-30
 
 ### Added
