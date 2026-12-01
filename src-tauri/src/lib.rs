@@ -890,10 +890,9 @@ struct StripEntry {
 /// strip ids are validated against this before becoming tray icon ids,
 /// including `family@account` cards. Stale family-level strip icons are
 /// removed for exactly this set.
-const STRIP_PROVIDER_IDS: [&str; 25] = [
+const STRIP_PROVIDER_IDS: [&str; 24] = [
     "claude",
     "codex",
-    "cursor",
     "opencode",
     "copilot",
     "grok",
@@ -4075,7 +4074,8 @@ mod tests {
         restore_kimi_wallet_rows,
         hydrate_fetch_time, restore_last_success_after_error,
         retain_current_key_card_results, strip_entry_application_order, strip_icon_ids_to_clear,
-        strip_is_active, strip_reset_ids, telemetry_starred_id, is_stable_metric_label,
+        strip_is_active, strip_provider_id_is_allowed, strip_reset_ids, telemetry_starred_id,
+        is_stable_metric_label,
         bench_for_error, updater_endpoint_strings, CachedSnap, FailState,
         KeyCardMutationGuard, StripEntry, SNAPSHOT_CACHE_MS, SNAPSHOT_CACHE_NEEDS_FLUSH,
         STALE_GRACE_MS, TEST_PERSIST_LAST_OK_FAIL,
@@ -4287,6 +4287,13 @@ mod tests {
         assert!(ids.contains(&"claude".into()));
         assert!(ids.contains(&"claude@work".into()));
         assert!(ids.contains(&"codex".into()));
+    }
+
+    #[test]
+    fn retired_cursor_strip_id_is_rejected() {
+        assert!(!strip_provider_id_is_allowed("cursor"));
+        assert!(!strip_provider_id_is_allowed("cursor@work"));
+        assert!(strip_provider_id_is_allowed("grok"));
     }
 
     #[test]
