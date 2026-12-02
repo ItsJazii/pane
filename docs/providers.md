@@ -605,8 +605,9 @@ the Grok CLI, or only the desktop app, still gets the card.
   `session_model_usage` table — model,
   billing route, token buckets, and the app's own cost per session).
   Detected when that file exists; no API key.
-- **Calls:** nothing. This is a purely local source — Hermes records
-  ZERO cost itself, so dollars are priced from Pane's shared catalog.
+- **Calls:** nothing. Pane reads the ledger locally. It uses a positive
+  cost from the ledger (actual preferred over estimated); otherwise,
+  Pane prices the tokens from its catalog.
 - **Shows:** a card with the two most recent user-selected models, their
   billing backends (AihubMix, MiniMax, a custom URL, …), and session count.
   Hermes's internal title/approval tasks still count toward real usage but

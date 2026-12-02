@@ -5,12 +5,10 @@
 //! route) with cumulative token buckets, the app's own cost fields, and
 //! first/last-seen stamps. Hermes can route the same chat through several
 //! backends (MiniMax OAuth, OpenRouter, AihubMix, a custom OpenAI-compatible
-//! URL, …). Every billing route lands on the Hermes card — the route
-//! only scopes how a row is priced: MiniMax OAuth and AihubMix
-//! (whether Hermes labeled it `aihubmix` or `custom` pointed at
-//! aihubmix.com) price at those providers' own rates, everything else
-//! by its logged model. Hermes records ZERO cost itself, so dollars
-//! come from the shared pricing catalog.
+//! URL, …). Every billing route lands on the Hermes card. Pane uses a
+//! positive cost from the ledger (actual preferred over estimated).
+//! Otherwise, it prices the tokens from the catalog, using the billing
+//! route to select a scoped rate when available.
 
 use super::minimax::{file_stamp, FileStamp};
 use super::{Metric, Snapshot};
