@@ -151,7 +151,7 @@ pub fn peak_windowed(model: &str) -> bool {
 /// The pre-changeover card (AihubMix's flat launch pricing) for V4.1
 /// Flash events before 2026-09-10T04:00Z. None for other models or
 /// later events — those use the resolved card as-is.
-pub fn v41_flash_legacy_card(model: &str, ts_ms: i64) -> Option<Price> {
+fn v41_flash_legacy_card(model: &str, ts_ms: i64) -> Option<Price> {
     if ts_ms >= V41_FLASH_CHANGEOVER_MS || !v41_flash_slug(model) {
         return None;
     }
@@ -163,7 +163,7 @@ pub fn v41_flash_legacy_card(model: &str, ts_ms: i64) -> Option<Price> {
 /// latest-model): $2 in / $10 out / $0.10 cache read through 2026-11-30,
 /// then the standard $4/$20/$0.20 card gemini4_list_card enforces over the
 /// catalogs.
-pub const GEMINI4_INTRO_END_MS: i64 = 1_796_112_000_000;
+const GEMINI4_INTRO_END_MS: i64 = 1_796_112_000_000;
 
 /// The last `/` segment when it spells Gemini 4 Argon — exactly or as
 /// `gemini-4-argon-<suffix>` (effort tails, -fast, dated snapshots),
@@ -239,7 +239,7 @@ fn cyber_permissive_slug(model: &str) -> bool {
     seg.contains("cyber-permissive")
 }
 
-pub fn gemini4_intro_card(model: &str, ts_ms: i64) -> Option<Price> {
+fn gemini4_intro_card(model: &str, ts_ms: i64) -> Option<Price> {
     gemini4_intro_card_in(&store().lock().unwrap(), model, ts_ms)
 }
 
@@ -248,7 +248,7 @@ pub fn gemini4_intro_card(model: &str, ts_ms: i64) -> Option<Price> {
 /// $4 in / $20 out / $0.20 cache read, cache write at input. Enforced
 /// over the catalogs, which still carry the intro rate after the promo
 /// ends — the bare baked arm alone would lose to LiteLLM's stale card.
-pub fn gemini4_list_card(model: &str, ts_ms: i64) -> Option<Price> {
+fn gemini4_list_card(model: &str, ts_ms: i64) -> Option<Price> {
     if ts_ms < GEMINI4_INTRO_END_MS {
         return None;
     }
