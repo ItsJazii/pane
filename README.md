@@ -168,7 +168,7 @@ error text) — see [Privacy](#privacy--security) for the full contract.
 | Grok (Grok Build, Grok CLI) | One card for both sign-ins: `%USERPROFILE%\.grok\auth.json` + Grok billing/subscription APIs for the weekly pool; the Grok Build desktop app's (formerly Cursor) local state database + usage RPC for its plan bars, with `cursor.com/api/usage-summary` keeping them live when the RPC host is unreachable |
 | Devin (Devin CLI) | `%APPDATA%\devin\credentials.toml` + GetUserStatus RPC; local CLI session store for spend |
 | Droid (Factory CLI) | Droid CLI login (`~/.factory/auth.v2.keyring`, read-only) + Factory billing limits API; local `~/.factory/sessions` for spend |
-| MiniMax | API key (Settings, env var, or CLI config) + token-plan API |
+| MiniMax | MiniMax Code sign-in or API key (Settings, env var, or CLI config) + token-plan API; extra plans by API key, each with its own bars on the card |
 | OpenRouter | API key (Settings) or key stored by OpenCode |
 | Z.ai | API key (Settings), CLI key file, or env var |
 | Antigravity | Local language server, or Google Cloud Code API via Credential Manager; local conversation databases for spend |

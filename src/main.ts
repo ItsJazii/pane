@@ -1081,7 +1081,9 @@ function ensureLayout(): void {
         } else {
           L.metricOrder.push(m.label);
         }
-        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used") L.onDemand.push(m.label);
+        // ("Plan · <name>" is a MiniMax plan whose key is failing — it must
+        // stay in view, not behind Show more.)
+        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used" && !m.label.startsWith("Plan · ")) L.onDemand.push(m.label);
         changed = true;
       }
       // Do not yank an existing progress row out of Show more or shuffle
@@ -5609,6 +5611,170 @@ function siteKeyManager(id: string) {
   return siteKeyManagers.find((manager) => manager.family === providerFamily(id));
 }
 
+// ---------------------------------------------------------------------
+// Extra MiniMax plans: every key saved in the MiniMax key field beyond
+// the main one is another plan on the same MiniMax card — its bars show
+// as "5 Hours · <name>" / "Weekly · <name>". They are listed under the
+// field for renaming and removing; the mcode login is not listed.
+// ---------------------------------------------------------------------
+interface MinimaxAccount {
+  id: string;
+  name: string;
+  cardId: string;
+}
+let minimaxAccounts: MinimaxAccount[] = [];
+let minimaxBusy = false;
+
+/// The MiniMax card's saved row settings name a plan's rows by label
+/// ("5 Hours · Work"). Renaming a plan carries its order, Show more,
+/// hidden and star choices (and the tray pin) to the new labels;
+/// removing one (`to` undefined) drops them.
+function retargetMinimaxRows(from: string, to: string | undefined): void {
+  const suffix = ` · ${from}`;
+  const next = (label: string): string | undefined =>
+    label.endsWith(suffix) ? (to === undefined ? undefined : `${label.slice(0, -suffix.length)} · ${to}`) : label;
+  const remap = (labels: string[]): string[] =>
+    labels.map(next).filter((label): label is string => label !== undefined);
+  const L = config.layout?.providers.minimax;
+  if (L) {
+    L.metricOrder = remap(L.metricOrder);
+    L.onDemand = remap(L.onDemand);
+    L.hidden = remap(L.hidden);
+    L.starred = remap(L.starred);
+    void patchConfig({ layout: config.layout }).catch(() => {});
+  }
+  if (config.pinned?.provider === "minimax" && config.pinned.label.endsWith(suffix)) {
+    const label = next(config.pinned.label);
+    config.pinned = label ? { provider: "minimax", label } : null;
+    void patchConfig({ pinned: config.pinned }).catch(() => {});
+  }
+}
+
+function setMinimaxStatus(key: string, vars: Record<string, string | number>): void {
+  const el = document.querySelector("#status");
+  if (el) el.textContent = t(key, vars);
+}
+
+function renderMinimaxAccounts(): void {
+  const list = document.querySelector<HTMLElement>("#minimax-accounts");
+  if (!list) return;
+  list.innerHTML = minimaxAccounts
+    .map(
+      (a) => `
+      <li class="ona-key"><div class="ona-key-row">
+        <input class="minimax-account-name" type="text" spellcheck="false" maxlength="40"
+          data-minimax-rename="${escapeHtml(a.id)}" value="${escapeHtml(a.name)}"
+          title="${escapeHtml(t("settings.minimaxAccountNameTip"))}" />
+        <button type="button" class="mini-btn" data-minimax-remove="${escapeHtml(a.id)}">${escapeHtml(
+          t("settings.minimaxAccountRemove"),
+        )}</button>
+      </div></li>`,
+    )
+    .join("");
+}
+
+async function loadMinimaxAccounts(): Promise<void> {
+  try {
+    minimaxAccounts = await invoke<MinimaxAccount[]>("minimax_accounts_list");
+  } catch (err) {
+    setMinimaxStatus("footer.minimaxAccountFailed", { err: String(err) });
+  }
+  renderMinimaxAccounts();
+}
+
+/// Save from the MiniMax key field. Every key saved there is another
+/// plan on the MiniMax card; only the first key on a PC with no MiniMax Code sign-in
+/// (and an empty field, which clears) is the card's main key. Returns
+/// false when the generic key path should handle the save.
+async function saveMinimaxKey(): Promise<boolean> {
+  const keyEl = document.querySelector<HTMLInputElement>("#key-minimax")!;
+  const key = keyEl.value;
+  if (!key.trim()) return false;
+  if (minimaxBusy) return true;
+  minimaxBusy = true;
+  try {
+    const saved = await invoke<{ kind: "main" } | { kind: "account"; account: MinimaxAccount }>(
+      "minimax_key_save",
+      { key },
+    );
+    if (saved.kind === "main") return false;
+    const account = saved.account;
+    // Same as any pasted key: saving one says "show me MiniMax".
+    recentlyKeyed.set("minimax", refreshGeneration);
+    if (config.disabled.includes("minimax")) {
+      await patchConfig({ disabled: config.disabled.filter((id) => id !== "minimax") }).catch(() => {});
+    }
+    keyEl.value = "";
+    await loadMinimaxAccounts();
+    setMinimaxStatus("footer.minimaxAccountAdded", { name: `MiniMax · ${account.name}` });
+    await forceUsageRefreshAttempt();
+    requestTraySync();
+  } catch (err) {
+    setMinimaxStatus("footer.minimaxAccountFailed", { err: String(err) });
+  } finally {
+    minimaxBusy = false;
+  }
+  return true;
+}
+
+async function renameMinimaxAccount(id: string, name: string): Promise<void> {
+  const current = minimaxAccounts.find((a) => a.id === id);
+  if (!current || minimaxBusy || name.trim() === current.name) {
+    renderMinimaxAccounts();
+    return;
+  }
+  minimaxBusy = true;
+  try {
+    const account = await invoke<MinimaxAccount>("minimax_account_rename", { id, name });
+    retargetMinimaxRows(current.name, account.name);
+    await loadMinimaxAccounts();
+    await forceUsageRefreshAttempt();
+    requestTraySync();
+  } catch (err) {
+    setMinimaxStatus("footer.minimaxAccountFailed", { err: String(err) });
+    renderMinimaxAccounts();
+  } finally {
+    minimaxBusy = false;
+  }
+}
+
+async function removeMinimaxAccount(id: string): Promise<void> {
+  const account = minimaxAccounts.find((a) => a.id === id);
+  if (!account || minimaxBusy) return;
+  minimaxBusy = true;
+  try {
+    await invoke("minimax_account_remove", { id });
+    retargetMinimaxRows(account.name, undefined);
+    await loadMinimaxAccounts();
+    setMinimaxStatus("footer.minimaxAccountRemoved", { name: `MiniMax · ${account.name}` });
+    renderAll();
+    populatePinnedOptions();
+    await forceUsageRefreshAttempt();
+    requestTraySync();
+  } catch (err) {
+    setMinimaxStatus("footer.minimaxAccountFailed", { err: String(err) });
+  } finally {
+    minimaxBusy = false;
+  }
+}
+
+function initMinimaxAccounts(): void {
+  const list = document.querySelector<HTMLElement>("#minimax-accounts");
+  list?.addEventListener("click", (e) => {
+    const id = (e.target as HTMLElement).closest<HTMLElement>("[data-minimax-remove]")?.dataset.minimaxRemove;
+    if (id) void removeMinimaxAccount(id);
+  });
+  list?.addEventListener("change", (e) => {
+    const input = (e.target as HTMLElement).closest<HTMLInputElement>("[data-minimax-rename]");
+    if (input) void renameMinimaxAccount(input.dataset.minimaxRename!, input.value);
+  });
+  list?.addEventListener("keydown", (e) => {
+    const input = (e.target as HTMLElement).closest<HTMLInputElement>("[data-minimax-rename]");
+    if (input && e.key === "Enter") input.blur();
+  });
+  void loadMinimaxAccounts();
+}
+
 async function unparkRecentlyKeyed(): Promise<void> {
   if (!config.disabled.some((id) => recentlyKeyed.has(id))) return;
   await patchConfig({
@@ -5617,6 +5783,7 @@ async function unparkRecentlyKeyed(): Promise<void> {
 }
 
 async function saveApiKey(provider: string): Promise<void> {
+  if (provider === "minimax" && (await saveMinimaxKey())) return;
   const input = document.querySelector<HTMLInputElement>(`#key-${provider}`)!;
   const status = document.querySelector("#status")!;
   let enableGeneration: number | undefined;
@@ -5688,6 +5855,7 @@ function applyLocale(): void {
   applyStaticI18n();
   void applyWidgetState(); // its button hints are stateful, not data-i18n
   for (const manager of siteKeyManagers) manager.render();
+  renderMinimaxAccounts();
   applyAppearance();
   const status = document.querySelector("#status");
   if (status) {
@@ -5979,6 +6147,7 @@ async function initSettings(): Promise<void> {
   });
 
   for (const manager of siteKeyManagers) manager.init();
+  initMinimaxAccounts();
 
   initWidget({ getConfig: () => config, patchConfig, brandColor: spendColor, syncSeasonalFx: syncBats });
 }
@@ -6157,6 +6326,7 @@ window.addEventListener("DOMContentLoaded", () => {
     document.body.classList.toggle("settings-open", open);
     document.querySelector("#settings-btn")?.classList.toggle("active", open);
     if (open) for (const manager of siteKeyManagers) void manager.load();
+    if (open) void loadMinimaxAccounts();
   };
   document.querySelector("#settings-btn")!.addEventListener("click", () => {
     setDrawer(false);

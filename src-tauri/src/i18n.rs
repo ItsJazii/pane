@@ -21,10 +21,20 @@ pub fn quit_label(cfg: &Value) -> &'static str {
 }
 
 pub fn metric_label(cfg: &Value, label: &str) -> String {
-    match resolved_locale(cfg) {
+    let one = |label: &str| match resolved_locale(cfg) {
         "zh" => zh_metric(label),
         "ru" => ru_metric(label),
         _ => label.to_string(),
+    };
+    let direct = one(label);
+    if direct != label {
+        return direct;
+    }
+    // "5 Hours · Account 2" (an extra MiniMax plan's row): translate the
+    // row name, keep the account's name.
+    match label.split_once(" · ") {
+        Some((base, who)) => format!("{} · {who}", one(base)),
+        None => direct,
     }
 }
 

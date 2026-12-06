@@ -30,13 +30,34 @@ const ENDPOINTS: [&str; 4] = [
     "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
 ];
 
+/// The key for the card's own rows: Settings, environment or CLI config
+/// — unless that key is saved as an extra plan. A plan key always shows
+/// as that plan (its named rows, fetched once under its own id); the
+/// card's own rows never use it, so one key never draws two sets of rows
+/// and a plan's rows keep their names whatever happens to the sign-in.
 fn find_api_key() -> Option<String> {
+    key_not_a_plan(resolved_api_key(), super::minimax_accounts::has_key)
+}
+
+fn key_not_a_plan(key: Option<String>, is_plan: impl Fn(&str) -> bool) -> Option<String> {
+    key.filter(|k| !is_plan(k))
+}
+
+/// The key Settings, the environment or the CLI config resolves to,
+/// whether or not it is also saved as a plan.
+fn resolved_api_key() -> Option<String> {
     if let Some(key) = super::stored_api_key(ID, &["MINIMAX_API_KEY"]) {
         return Some(key);
     }
     let path = dirs::home_dir()?.join(".minimax").join("config.yaml");
     let raw = std::fs::read_to_string(path).ok()?;
     cli_config_key(&raw)
+}
+
+/// True when `key` is what Settings, the environment or the CLI config
+/// resolves to — the key a cached main snapshot may have been read with.
+pub fn is_resolved_key(key: &str) -> bool {
+    resolved_api_key().as_deref() == Some(key.trim())
 }
 
 /// The MiniMax Agent CLI key at exactly provider.minimax.options.apiKey —
@@ -76,6 +97,41 @@ fn cli_config_key(raw: &str) -> Option<String> {
     None
 }
 
+/// Whether a key saved in Settings is another plan for the card, or its
+/// first source. It is another plan as soon as the card has anything at
+/// all: a live mcode sign-in, a key from Settings, the environment or the
+/// CLI config (even one that is itself tracked as a plan), or any saved
+/// plan. Only a card with nothing takes the key as its main key.
+pub fn has_any_source() -> bool {
+    source_exists(
+        mcode_login().is_some(),
+        resolved_api_key().is_some(),
+        !super::minimax_accounts::cards().is_empty(),
+    )
+}
+
+fn source_exists(signed_in: bool, resolved_key: bool, any_plan: bool) -> bool {
+    signed_in || resolved_key || any_plan
+}
+
+/// The key that feeds the card's own rows right now. None while a
+/// MiniMax Code sign-in is live: the login feeds them then, and a key
+/// (Settings, environment, CLI config) is only its fallback. Never a key
+/// that is saved as a plan.
+pub fn main_rows_key() -> Option<String> {
+    if mcode_login().is_some() {
+        None
+    } else {
+        find_api_key()
+    }
+}
+
+/// True when `key` is what feeds the card's own rows right now — saving
+/// it again must not add the same plan a second time.
+pub fn is_main_key(key: &str) -> bool {
+    main_rows_key().as_deref() == Some(key.trim())
+}
+
 pub async fn snapshot() -> Snapshot {
     match fetch().await {
         Ok(s) => s,
@@ -107,10 +163,42 @@ async fn fetch() -> Result<Snapshot, String> {
     }
 }
 
+/// The plan chip for a key-only fetch: the quota endpoint names no tier.
+const KEY_PLAN: &str = "Coding Plan";
+
+/// One extra plan (a further key saved in Settings): its own key, its own
+/// snapshot. Never the mcode login, its remembered tier, the main card's key
+/// or any environment key — only the key saved for this account.
+pub async fn snapshot_account(card: super::minimax_accounts::AccountCard) -> Snapshot {
+    account_snapshot(&card.id, &card.name, fetch_with_key(&card.api_key, KEY_PLAN.into()).await)
+}
+
+/// The key fetch's result under the account's own id and name.
+fn account_snapshot(id: &str, name: &str, fetched: Result<Snapshot, String>) -> Snapshot {
+    match fetched {
+        Ok(mut snap) => {
+            snap.id = id.to_string();
+            snap.name = name.to_string();
+            snap
+        }
+        // Every key endpoint answers a wrong or revoked key with code 1004
+        // and wording about cookies or headers that points nowhere.
+        Err(e) if e.contains("(code 1004)") => Snapshot::error(
+            id,
+            name,
+            "MiniMax did not accept this API key (code 1004) — remove it in Settings and save it again".into(),
+        ),
+        Err(e) => Snapshot::error(id, name, e),
+    }
+}
+
 async fn fetch_via_key(key: &str) -> Result<Snapshot, String> {
     // When an mcode login was seen before its token lapsed, keep its plan
     // tier on the chip instead of flipping back to "Coding Plan".
-    let plan = remembered_tier().unwrap_or_else(|| "Coding Plan".into());
+    fetch_with_key(key, remembered_tier().unwrap_or_else(|| KEY_PLAN.into())).await
+}
+
+async fn fetch_with_key(key: &str, plan: String) -> Result<Snapshot, String> {
     let mut last_error = String::from("quota endpoint unreachable");
     for endpoint in ENDPOINTS {
         let resp = match super::http()
@@ -1672,5 +1760,66 @@ mod tests {
         } else {
             eprintln!("spend: no minimax entry");
         }
+    }
+}
+
+#[cfg(test)]
+mod account_card_tests {
+    use super::{account_snapshot, key_not_a_plan, parse_remains, KEY_PLAN};
+    use serde_json::json;
+
+    #[test]
+    fn a_plan_key_never_feeds_the_cards_own_rows() {
+        let is_plan = |k: &str| k == "sk-work";
+        // The resolved key is saved as a plan: the card's own rows have no
+        // key (no fallback, no second fetch) and the plan keeps its rows.
+        assert_eq!(key_not_a_plan(Some("sk-work".into()), is_plan), None);
+        assert_eq!(key_not_a_plan(Some("sk-main".into()), is_plan).as_deref(), Some("sk-main"));
+        assert_eq!(key_not_a_plan(None, is_plan), None);
+    }
+
+    #[test]
+    fn a_card_with_anything_takes_a_new_key_as_another_plan() {
+        use super::source_exists;
+        // (signed in, resolved key, any saved plan)
+        assert!(source_exists(true, false, false));
+        assert!(source_exists(false, true, false));
+        // The sign-in lapsed and the old fallback key is now a plan: the
+        // next key is still another plan, not the main key.
+        assert!(source_exists(false, false, true));
+        assert!(!source_exists(false, false, false));
+    }
+
+    #[test]
+    fn an_account_fetch_lands_on_its_own_card() {
+        let doc = json!({ "model_remains": [{
+            "model_name": "MiniMax-M2",
+            "current_interval_total_count": 1000, "current_interval_usage_count": 750,
+            "current_weekly_remaining_percent": 60.0, "current_weekly_status": 1,
+        }]});
+        let fetched = parse_remains(&doc, Some(KEY_PLAN.into())).ok_or_else(|| "no rows".to_string());
+        let snap = account_snapshot("minimax@abc", "MiniMax · Work", fetched);
+        assert_eq!((snap.id.as_str(), snap.name.as_str()), ("minimax@abc", "MiniMax · Work"));
+        assert_eq!(snap.status, "ok");
+        assert_eq!(snap.plan.as_deref(), Some("Coding Plan"));
+        let labels: Vec<&str> = snap.metrics.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["5 Hours", "Weekly"]);
+        assert_eq!(snap.metrics[0].used_percent, Some(25.0));
+    }
+
+    #[test]
+    fn an_account_error_stays_on_its_own_card() {
+        // The vendor's own wording for a wrong key, as every endpoint
+        // answers it today.
+        let rejected = Err("MiniMax: cookie is missing, log in again (code 1004)".to_string());
+        let snap = account_snapshot("minimax@abc", "MiniMax · Work", rejected);
+        assert_eq!((snap.id.as_str(), snap.name.as_str()), ("minimax@abc", "MiniMax · Work"));
+        assert_eq!(snap.status, "error");
+        let msg = snap.error.as_deref().unwrap();
+        assert!(msg.contains("did not accept this API key") && msg.contains("Settings"), "{msg}");
+
+        // Anything else passes through untouched.
+        let other = account_snapshot("minimax@abc", "MiniMax · Work", Err("quota endpoint: HTTP 503".into()));
+        assert_eq!(other.error.as_deref(), Some("quota endpoint: HTTP 503"));
     }
 }

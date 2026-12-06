@@ -103,7 +103,7 @@ Pane 是一款轻量的 Tauri v2 应用：Rust 核心负责数据处理，原生
 | Grok（Grok Build、Grok CLI） | 两种登录合并为一张卡片：`%USERPROFILE%\.grok\auth.json` + Grok 账单/订阅 API（每周额度池）；Grok Build 桌面应用（原 Cursor）的本地状态数据库 + 用量 RPC（套餐进度条），RPC 主机无法访问时由 `cursor.com/api/usage-summary` 保持更新 |
 | Devin（Devin CLI） | `%APPDATA%\devin\credentials.toml` + GetUserStatus RPC；本地 CLI 会话记录用于统计花费 |
 | Droid（Factory CLI） | Droid CLI 登录（`~/.factory/auth.v2.keyring`，只读）+ Factory 额度 API；本地 `~/.factory/sessions` 用于统计花费 |
-| MiniMax | API Key（设置、环境变量或 CLI 配置）+ Token 套餐 API |
+| MiniMax | MiniMax Code 登录或 API Key（设置、环境变量或 CLI 配置）+ Token 套餐 API；可用 API 密钥添加更多套餐，每个套餐在卡片上有自己的进度条 |
 | OpenRouter | API Key（设置）或 OpenCode 保存的 Key |
 | Z.ai | API Key（设置）、CLI Key 文件或环境变量 |
 | Antigravity | 本地语言服务器，或通过凭据管理器访问 Google Cloud Code API；本地对话数据库用于统计花费 |

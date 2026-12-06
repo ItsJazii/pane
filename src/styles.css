@@ -616,6 +616,14 @@ select:focus-visible {
   flex: none;
 }
 
+.minimax-accounts:empty {
+  display: none;
+}
+
+.minimax-accounts {
+  margin: -2px 0 10px;
+}
+
 .ona-keys-empty {
   margin: 0 0 8px;
   font-size: 11px;
@@ -674,7 +682,8 @@ select:focus-visible {
 .ona-key-add input[type="text"],
 .ona-key-add input[type="password"],
 .ona-key-edit input[type="text"],
-.ona-key-edit input[type="password"] {
+.ona-key-edit input[type="password"],
+.minimax-account-name {
   flex: 1;
   min-width: 0;
   background: transparent;
@@ -688,6 +697,7 @@ select:focus-visible {
   outline: none;
 }
 
+.minimax-account-name:focus-visible,
 .ona-add input[type="text"]:focus-visible,
 .ona-edit input[type="text"]:focus-visible,
 .ona-key-add input[type="text"]:focus-visible,

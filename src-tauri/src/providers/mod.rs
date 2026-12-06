@@ -15,6 +15,7 @@ pub mod hermes;
 pub mod kilo;
 pub mod kimi;
 pub mod minimax;
+pub mod minimax_accounts;
 pub mod moonshot;
 pub mod ollama;
 pub mod onenewapi;
