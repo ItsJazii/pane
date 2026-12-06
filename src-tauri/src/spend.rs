@@ -2163,10 +2163,10 @@ fn claude_file(file: &Path) -> FileData {
     data
 }
 
-/// MiniMax spend: the Agent CLI's own local token_usage store (its
-/// cost_usd preferred, catalog-priced otherwise) plus `extra` — rows
-/// other apps (Claude Code, pi / oh-my-pi / Step Code, the DeepSeek app,
-/// Hermes) logged against MiniMax's own API.
+/// MiniMax spend: the local Agent CLI and mcode ledgers (recorded cost
+/// preferred, catalog-priced otherwise) plus `extra` — rows other apps
+/// (Claude Code, pi / oh-my-pi / Step Code, the DeepSeek app, Hermes)
+/// logged against MiniMax's own API.
 fn minimax(extra: FileData) -> ProviderSpend {
     let mut data = extra;
     for ev in providers::minimax::collect_usage_events() {

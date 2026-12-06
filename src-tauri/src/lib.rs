@@ -1960,11 +1960,10 @@ fn is_free_plan(plan: &str) -> bool {
 /// One MiniMax card for every plan. Each extra account (`minimax@<id>`,
 /// a saved plan key) keeps its own fetch and cache, but its bars are
 /// shown on the main MiniMax card with the account's name after the row
-/// name — "5 Hours · Account 2", "Weekly · Account 2" — under the
-/// signed-in plan's own "5 Hours" and "Weekly". A
-/// plan's bars are exact for that plan wherever its key is used; spend
-/// rows stay one set for all MiniMax usage. With no usable main card the
-/// first account's snapshot becomes the card.
+/// name — "5 Hours · Account 2", "Weekly · Account 2" — alongside the
+/// main plan's rows, if any. Spend rows stay one set for all MiniMax
+/// usage. The main snapshot keeps its plan; without a usable main
+/// snapshot, a fresh `minimax` snapshot has no plan of its own.
 fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
     let mut accounts = Vec::new();
     let mut i = 0;
@@ -3331,16 +3330,14 @@ enum MinimaxKeySave {
     Account { account: providers::minimax_accounts::AccountDto },
 }
 
-/// Whether a key saved in the MiniMax field becomes an extra plan on
+/// Whether a non-empty key saved in the MiniMax field becomes an extra plan on
 /// the card. It does when the card already has any source (mcode sign-in,
 /// a key, or a saved plan) and this is not the key feeding the card's own
-/// rows right now;
-/// an empty field (clear) and a first key with nothing else to read go to
-/// the main slot. While a MiniMax Code sign-in is live it feeds the main
+/// rows right now. While a MiniMax Code sign-in is live it feeds the main
 /// rows, so any key — even one saved or exported as the fallback — can be
 /// tracked as a plan of its own.
-fn minimax_key_is_extra_account(key_is_empty: bool, main_has_source: bool, is_main_key: bool) -> bool {
-    !key_is_empty && main_has_source && !is_main_key
+fn minimax_key_is_extra_account(main_has_source: bool, is_main_key: bool) -> bool {
+    main_has_source && !is_main_key
 }
 
 /// One MiniMax field for every key: each key saved there is another plan
@@ -3359,7 +3356,6 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
         return Err(format!("this API key is already saved as \"{name}\""));
     }
     if !minimax_key_is_extra_account(
-        false,
         providers::minimax::has_any_source(),
         providers::minimax::is_main_key(key),
     ) {
@@ -6834,22 +6830,25 @@ mod grok_config_fold_tests {
 mod minimax_account_card_tests {
     use super::{
         cached_minimax_id_is_configured, card_is_disabled, is_credential_scoped_card,
-        minimax_key_is_extra_account,
+        minimax_key_is_extra_account, minimax_key_save, MinimaxKeySave,
     };
     use std::collections::HashSet;
 
     #[test]
-    fn one_field_decides_between_the_main_card_and_a_new_card() {
-        // (key_is_empty, main_has_source, is_main_key) -> extra account?
-        // Signed in to mcode (or a main key saved): a new key is a new card.
-        assert!(minimax_key_is_extra_account(false, true, false));
+    fn non_empty_key_goes_to_the_main_slot_or_an_extra_plan() {
+        // Signed in to mcode (or a main key saved): a new key is an extra plan.
+        assert!(minimax_key_is_extra_account(true, false));
         // Nothing feeds the main card yet: the first key becomes its key.
-        assert!(!minimax_key_is_extra_account(false, false, false));
+        assert!(!minimax_key_is_extra_account(false, false));
         // Re-saving the main card's own key never duplicates the account.
-        assert!(!minimax_key_is_extra_account(false, true, true));
-        // An empty field clears the main card's key, as before.
-        assert!(!minimax_key_is_extra_account(true, true, false));
-        assert!(!minimax_key_is_extra_account(true, false, false));
+        assert!(!minimax_key_is_extra_account(true, true));
+    }
+
+    #[test]
+    fn blank_key_uses_the_main_clear_path() {
+        for key in ["", " \t\n"] {
+            assert!(matches!(minimax_key_save(key.into()), Ok(MinimaxKeySave::Main)));
+        }
     }
 
     #[test]
