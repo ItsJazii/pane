@@ -425,11 +425,11 @@ the Grok CLI, or only the desktop app, still gets the card.
   breakdown (the CLI's own cost_usd is preferred; catalog
   pricing otherwise).
 - **More plans:** the MiniMax field in Settings → API keys takes every
-  key. A key saved while the card already has something to read (a
-  live mcode sign-in, or a key from Settings, the environment or the
-  CLI config) is tracked as an extra plan; a key saved while it has
-  nothing becomes the card's main key, as before, and saving the field
-  empty still clears that key. While an mcode sign-in is live it feeds
+  key. A key saved while the card already has anything at all (a live
+  mcode sign-in, a key from Settings, the environment or the CLI
+  config, or a saved plan) is tracked as an extra plan; a key saved
+  while it has nothing becomes the card's main key, as before, and
+  saving the field empty still clears that key. While an mcode sign-in is live it feeds
   the card's own rows, so any key can be added as a plan — including
   one that is also saved or exported as the fallback key (it stops
   being the fallback); with no sign-in, re-saving the key that feeds

@@ -97,12 +97,21 @@ fn cli_config_key(raw: &str) -> Option<String> {
     None
 }
 
-/// Whether the main `minimax` card already has something to read: a live
-/// mcode sign-in, or a key (Settings, environment, CLI config). A key
-/// saved in Settings while it does becomes an extra plan on the card; one
-/// saved while it does not becomes the card's main key.
-pub fn main_card_has_source() -> bool {
-    mcode_login().is_some() || find_api_key().is_some()
+/// Whether a key saved in Settings is another plan for the card, or its
+/// first source. It is another plan as soon as the card has anything at
+/// all: a live mcode sign-in, a key from Settings, the environment or the
+/// CLI config (even one that is itself tracked as a plan), or any saved
+/// plan. Only a card with nothing takes the key as its main key.
+pub fn has_any_source() -> bool {
+    source_exists(
+        mcode_login().is_some(),
+        resolved_api_key().is_some(),
+        !super::minimax_accounts::cards().is_empty(),
+    )
+}
+
+fn source_exists(signed_in: bool, resolved_key: bool, any_plan: bool) -> bool {
+    signed_in || resolved_key || any_plan
 }
 
 /// The key that feeds the card's own rows right now. None while a
@@ -1767,6 +1776,18 @@ mod account_card_tests {
         assert_eq!(key_not_a_plan(Some("sk-work".into()), is_plan), None);
         assert_eq!(key_not_a_plan(Some("sk-main".into()), is_plan).as_deref(), Some("sk-main"));
         assert_eq!(key_not_a_plan(None, is_plan), None);
+    }
+
+    #[test]
+    fn a_card_with_anything_takes_a_new_key_as_another_plan() {
+        use super::source_exists;
+        // (signed in, resolved key, any saved plan)
+        assert!(source_exists(true, false, false));
+        assert!(source_exists(false, true, false));
+        // The sign-in lapsed and the old fallback key is now a plan: the
+        // next key is still another plan, not the main key.
+        assert!(source_exists(false, false, true));
+        assert!(!source_exists(false, false, false));
     }
 
     #[test]

@@ -2052,10 +2052,11 @@ fn minimax_plan_row_label(row: &str, plan: &str) -> String {
 /// What the alert engine judges for MiniMax: every plan as its own
 /// snapshot, with its own freshness. The folded card is stale as soon as
 /// one plan is, and the engine skips stale snapshots whole — a revoked
-/// key on one plan must not mute "almost out" on another. The views share
-/// the card's id and carry the card's row labels, so alert state keys
-/// (`minimax:<label>`) match what the card shows. Empty when there are no
-/// extra plans (the plain snapshot list is used as is).
+/// key on one plan must not mute "almost out" on another. Each view keeps
+/// its plan's own id, so its alert history is its own too: forgetting one
+/// plan (or the card's own rows) never resets another's. Only the title
+/// and row labels are the card's, for the notification text. Empty when
+/// there are no extra plans (the plain snapshot list is used as is).
 fn minimax_plan_alert_views(all: &[providers::Snapshot]) -> Vec<providers::Snapshot> {
     let is_plan = |s: &providers::Snapshot| providers::minimax_accounts::is_account_card(&s.id);
     if !all.iter().any(is_plan) {
@@ -2067,7 +2068,6 @@ fn minimax_plan_alert_views(all: &[providers::Snapshot]) -> Vec<providers::Snaps
             let mut view = s.clone();
             if is_plan(s) {
                 let plan = minimax_plan_name(&s.name);
-                view.id = "minimax".into();
                 view.name = "MiniMax".into();
                 for m in &mut view.metrics {
                     m.label = minimax_plan_row_label(&m.label, &plan);
@@ -2981,6 +2981,7 @@ async fn fetch_usage(
         } else {
             std::borrow::Cow::Owned(
                 all.iter()
+                    // the folded card, replaced by its per-plan views
                     .filter(|s| s.id != "minimax")
                     .cloned()
                     .chain(minimax_alert_views)
@@ -3331,8 +3332,9 @@ enum MinimaxKeySave {
 }
 
 /// Whether a key saved in the MiniMax field becomes an extra plan on
-/// the card. It does when the card already has a source (mcode sign-in or
-/// a key) and this is not the key feeding the card's own rows right now;
+/// the card. It does when the card already has any source (mcode sign-in,
+/// a key, or a saved plan) and this is not the key feeding the card's own
+/// rows right now;
 /// an empty field (clear) and a first key with nothing else to read go to
 /// the main slot. While a MiniMax Code sign-in is live it feeds the main
 /// rows, so any key — even one saved or exported as the fallback — can be
@@ -3358,7 +3360,7 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
     }
     if !minimax_key_is_extra_account(
         false,
-        providers::minimax::main_card_has_source(),
+        providers::minimax::has_any_source(),
         providers::minimax::is_main_key(key),
     ) {
         return Ok(MinimaxKeySave::Main);
@@ -6922,10 +6924,11 @@ mod minimax_account_card_tests {
         work.stale = true; // revoked key, last-good numbers
         let all = vec![Snapshot::ok("claude", "Claude", None, vec![]), main, work];
         let views = minimax_plan_alert_views(&all);
-        // One view per plan, all under the card's id, each with its own
-        // freshness and the labels the card shows.
+        // One view per plan, each under its own id (its alert history is
+        // its own), with its own freshness and the card's title and labels.
         assert_eq!(views.len(), 2);
-        assert!(views.iter().all(|v| v.id == "minimax" && v.name == "MiniMax"));
+        assert_eq!(views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["minimax", "minimax@w"]);
+        assert!(views.iter().all(|v| v.name == "MiniMax"));
         assert_eq!((views[0].stale, views[0].metrics[0].label.as_str()), (false, "Weekly"));
         assert_eq!((views[1].stale, views[1].metrics[0].label.as_str()), (true, "Weekly · Work"));
         // No extra plans: the plain list is used, no views.
