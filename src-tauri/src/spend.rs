@@ -639,17 +639,35 @@ fn minimax_api_model(model: &str) -> bool {
     model.rsplit('/').next().unwrap_or(model).starts_with("MiniMax-")
 }
 
-/// Whether a row with a recorded provider was billed by MiniMax's own
-/// API: a `minimax*` provider, or the vendor's model spelling on a route
-/// that is not a known reseller. Such usage counts on the MiniMax card
-/// wherever it was run — the one exception to "spend stays on the app
-/// that ran it".
-fn minimax_api_row(provider: &str, model: &str) -> bool {
-    let provider = provider.to_ascii_lowercase();
-    if provider.starts_with("minimax") {
-        return true;
+/// A recorded provider that is MiniMax's own API (`minimax`,
+/// `minimax-cn`, `minimax-oauth`, …). Where a log names the provider, the
+/// name decides — a `MiniMax-…` model on any other provider is that
+/// gateway's billing, not MiniMax's.
+fn minimax_provider(provider: &str) -> bool {
+    provider.to_ascii_lowercase().starts_with("minimax")
+}
+
+/// Hermes records the base URL next to the provider. A row is MiniMax's
+/// own API when the URL's host is MiniMax's, or — with no URL — when the
+/// provider is `minimax*`. A URL at any other host is that gateway's
+/// billing whatever the provider or model is called (a pasted AihubMix
+/// URL is labelled `custom`).
+fn hermes_minimax_route(provider: &str, base_url: &str) -> bool {
+    if providers::hermes::is_aihubmix_route(provider, base_url) {
+        return false;
     }
-    !matches!(provider.as_str(), "aihubmix" | "openrouter") && minimax_api_model(model)
+    let base_url = base_url.trim();
+    if base_url.is_empty() {
+        return minimax_provider(provider);
+    }
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            ["minimax.io", "minimaxi.com"]
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        })
 }
 
 /// Move every row whose model matches `pred` out of `data` — day rows,
@@ -2065,8 +2083,9 @@ fn explicit_step_plan(provider: &str) -> bool {
 /// Models used in the app stay on the app's own card — which vendor
 /// billed a row only changes how it's priced — except rows billed by
 /// MiniMax's own API (`MiniMax-…` models), which are returned separately
-/// for the MiniMax card.
-fn claude(extra: FileData) -> (ProviderSpend, FileData) {
+/// for the MiniMax card when `route_minimax` is set (the MiniMax card is
+/// switched on; with it off they stay here, so no spend goes missing).
+fn claude(extra: FileData, route_minimax: bool) -> (ProviderSpend, FileData) {
     let root = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".claude"))
@@ -2092,7 +2111,11 @@ fn claude(extra: FileData) -> (ProviderSpend, FileData) {
     // driving a Claude account) joins here — per-account Claude totals
     // stay per account, never pooled.
     merge_data(&mut all, extra);
-    let minimax = split_models_by(&mut all, minimax_api_model);
+    let minimax = if route_minimax {
+        split_models_by(&mut all, minimax_api_model)
+    } else {
+        FileData::default()
+    };
     (build_spend("claude", "Claude", all), minimax)
 }
 
@@ -2100,7 +2123,7 @@ fn claude(extra: FileData) -> (ProviderSpend, FileData) {
 /// account's own config dir (each dir keeps its own projects/ logs, so the
 /// scopes never mix). Models in those logs stay on that account's card,
 /// except MiniMax-API rows, returned for the MiniMax card.
-fn claude_extra_accounts() -> (Vec<ProviderSpend>, FileData) {
+fn claude_extra_accounts(route_minimax: bool) -> (Vec<ProviderSpend>, FileData) {
     let mut spends = Vec::new();
     let mut minimax = FileData::default();
     for acct in providers::claude::discover_extra_accounts() {
@@ -2111,7 +2134,9 @@ fn claude_extra_accounts() -> (Vec<ProviderSpend>, FileData) {
         for file in files {
             merge_data(&mut all, claude_file(&file));
         }
-        merge_data(&mut minimax, split_models_by(&mut all, minimax_api_model));
+        if route_minimax {
+            merge_data(&mut minimax, split_models_by(&mut all, minimax_api_model));
+        }
         spends.push(build_spend(acct.id, acct.name, all));
     }
     (spends, minimax)
@@ -2192,12 +2217,15 @@ fn stepfun(extra: FileData) -> ProviderSpend {
 /// day. Routes land on the Hermes card — billing route only scopes
 /// pricing — except rows billed by MiniMax's own API, returned second
 /// for the MiniMax card.
-fn hermes_priced(events: Vec<providers::hermes::HermesUsage>) -> (FileData, FileData) {
+fn hermes_priced(
+    events: Vec<providers::hermes::HermesUsage>,
+    route_minimax: bool,
+) -> (FileData, FileData) {
     let mut hermes = FileData::default();
     let mut minimax = FileData::default();
     for ev in events {
-        let to_minimax = ev.billing_base_url.to_ascii_lowercase().contains("minimax")
-            || minimax_api_row(&ev.billing_provider, &ev.model);
+        let to_minimax =
+            route_minimax && hermes_minimax_route(&ev.billing_provider, &ev.billing_base_url);
         let data = if to_minimax { &mut minimax } else { &mut hermes };
         let Some(ts) = DateTime::from_timestamp_millis(ev.ts_ms) else { continue };
         let tokens = ev.input + ev.output + ev.reasoning + ev.cache_read + ev.cache_write;
@@ -2246,8 +2274,9 @@ fn hermes_priced(events: Vec<providers::hermes::HermesUsage>) -> (FileData, File
 
 /// Hermes card: the models used in the app (MiniMax-API rows go to the
 /// MiniMax card, returned second).
-fn hermes() -> (ProviderSpend, FileData) {
-    let (data, minimax) = hermes_priced(providers::hermes::collect_usage_events());
+fn hermes(route_minimax: bool) -> (ProviderSpend, FileData) {
+    let (data, minimax) =
+        hermes_priced(providers::hermes::collect_usage_events(), route_minimax);
     (build_spend("hermes", "Hermes", data), minimax)
 }
 
@@ -3347,7 +3376,7 @@ fn pi_file(file: &Path) -> FileData {
 /// every route its sessions drove stays on the StepFun card — the host's
 /// own usage — while ordinary pi rows join the card their billing route
 /// names.
-fn pi() -> (FileData, FileData, FileData, FileData, FileData, f64) {
+fn pi(route_minimax: bool) -> (FileData, FileData, FileData, FileData, FileData, f64) {
     let step_root = stepcode_sessions_dir();
     let step_canon = std::fs::canonicalize(&step_root).unwrap_or_else(|_| step_root.clone());
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -3374,7 +3403,7 @@ fn pi() -> (FileData, FileData, FileData, FileData, FileData, f64) {
             merge_data(if is_step { &mut step_code } else { &mut generic }, pi_file(&file));
         }
     }
-    pi_fold(step_code, generic)
+    pi_fold(step_code, generic, route_minimax)
 }
 
 /// Fold the two tagged pools into per-card FileData plus the Step Plan
@@ -3389,13 +3418,19 @@ fn pi() -> (FileData, FileData, FileData, FileData, FileData, f64) {
 fn pi_fold(
     mut step_code: FileData,
     mut generic: FileData,
+    route_minimax: bool,
 ) -> (FileData, FileData, FileData, FileData, FileData, f64) {
     let mut stepfun = FileData::default();
     let mut plan_usd = 0.0;
     // MiniMax's own API counts on the MiniMax card from either pool —
     // taken before Step Code folds its remaining tags into StepFun.
-    let mut minimax = take_tagged(&mut step_code, "minimax");
-    merge_data(&mut minimax, take_tagged(&mut generic, "minimax"));
+    // With the MiniMax card off they are treated like any unknown route:
+    // Step Code's fold into StepFun below, generic pi's are dropped.
+    let mut minimax = FileData::default();
+    if route_minimax {
+        minimax = take_tagged(&mut step_code, "minimax");
+        merge_data(&mut minimax, take_tagged(&mut generic, "minimax"));
+    }
     for tag in PI_TAGS {
         let part = take_tagged(&mut step_code, tag);
         if tag == "step-plan" {
@@ -3702,11 +3737,14 @@ fn droid() -> ProviderSpend {
 /// tokens when no source knows them (never skipped).
 /// Returns the DeepSeek card's rows and, second, rows billed by MiniMax's
 /// own API (for the MiniMax card).
-fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, FileData) {
+fn deepseek_harness_priced(
+    events: Vec<providers::dsh::DshEvent>,
+    route_minimax: bool,
+) -> (FileData, FileData) {
     let mut deepseek = FileData::default();
     let mut minimax = FileData::default();
     for ev in events {
-        let data = if minimax_api_row(&ev.provider, &ev.model) {
+        let data = if route_minimax && minimax_provider(&ev.provider) {
             &mut minimax
         } else {
             &mut deepseek
@@ -3768,13 +3806,13 @@ fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, 
     (deepseek, minimax)
 }
 
-fn deepseek_harness() -> (FileData, FileData) {
+fn deepseek_harness(route_minimax: bool) -> (FileData, FileData) {
     let (events, complete) =
         providers::dsh::collect_usage_events(scan_cutoff(Local::now()));
     if !complete {
         note_scan_gap();
     }
-    deepseek_harness_priced(events)
+    deepseek_harness_priced(events, route_minimax)
 }
 
 /// Antigravity keeps per-generation token counts in protobuf blobs inside
@@ -4286,7 +4324,10 @@ fn collect_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
+/// `route_minimax`: the MiniMax card is switched on, so usage other apps
+/// billed to MiniMax's own API moves to it. With the card off those rows
+/// stay on the app that ran them — a hidden card must not swallow spend.
+pub fn collect(cursor_csv: Option<String>, route_minimax: bool) -> Vec<ProviderSpend> {
     // Two overlapping collects share `touched` and rewrite spend_cache
     // from that set. Serialize so a second refresh waits — one scan
     // stays the same speed.
@@ -4305,25 +4346,25 @@ pub fn collect(cursor_csv: Option<String>) -> Vec<ProviderSpend> {
     if let Ok(mut s) = staged_hours().lock() {
         s.clear();
     }
-    let (pi_claude, pi_codex, pi_aihubmix, pi_stepfun, pi_minimax, pi_step_plan) = pi();
+    let (pi_claude, pi_codex, pi_aihubmix, pi_stepfun, pi_minimax, pi_step_plan) = pi(route_minimax);
     // Claude / Codex / OpenCode / Devin used to run one after another on
     // this machine that is minutes of IO. They touch different trees.
     let (mut list, step_plan_usd) = std::thread::scope(|s| {
         let claude_t = s.spawn(|| {
             spend_step("claude", || {
-                let (sp, mut minimax) = claude(pi_claude);
-                let (extras, minimax_extra) = claude_extra_accounts();
+                let (sp, mut minimax) = claude(pi_claude, route_minimax);
+                let (extras, minimax_extra) = claude_extra_accounts(route_minimax);
                 merge_data(&mut minimax, minimax_extra);
                 (sp, extras, minimax)
             })
         });
         let codex_t = s.spawn(|| spend_step("codex", || codex(pi_codex)));
         let oc_t = s.spawn(|| spend_step("opencode", opencode_accounts));
-        let hermes_t = s.spawn(|| spend_step("hermes", hermes));
+        let hermes_t = s.spawn(|| spend_step("hermes", || hermes(route_minimax)));
         let grok_t = s.spawn(|| spend_step("grok", grok));
         let devin_t = s.spawn(|| spend_step("devin", devin));
         let droid_t = s.spawn(|| spend_step("droid", droid));
-        let dsh_t = s.spawn(|| spend_step("deepseek", deepseek_harness));
+        let dsh_t = s.spawn(|| spend_step("deepseek", || deepseek_harness(route_minimax)));
         let agy_t = s.spawn(|| spend_step("antigravity", antigravity));
         let qwen_t = s.spawn(|| spend_step("qwen", qwen));
 
@@ -5227,13 +5268,29 @@ mod tests {
             ev("some-model", "custom", "https://api.minimax.io/v1", 1.0, 100.0),
             // A reseller's MiniMax model stays on the app's card.
             ev("minimax/minimax-m4", "openrouter", "", 4.0, 300.0),
-        ]);
+        ], true);
         // MiniMax's own API goes to the MiniMax card; the rest stay.
         assert_eq!((cost_sum(&minimax), tokens_sum(&minimax)), (3.0, 600.0));
         assert!(minimax.days.keys().any(|(_, m)| m == "MiniMax-M3"));
         assert_eq!((cost_sum(&data), tokens_sum(&data)), (7.0, 1_000.0));
         assert!(data.days.keys().any(|(_, m)| m == "gpt-5.6"));
         assert!(data.days.keys().any(|(_, m)| m == "minimax/minimax-m4"));
+
+        // A gateway serving the vendor-spelled model under a pasted URL
+        // (Hermes labels it `custom`) is the gateway's billing, and so is
+        // a `minimax` provider pointed at someone else's host.
+        let (data, minimax) = hermes_priced(vec![
+            ev("MiniMax-M3.1-Flash", "custom", "https://aihubmix.com/v1", 1.0, 100.0),
+            ev("MiniMax-M3.1-Flash", "custom", "https://gateway.example/minimax/v1", 1.0, 100.0),
+            ev("MiniMax-M4", "minimax", "https://api.minimaxi.com/v1", 2.0, 200.0),
+        ], true);
+        assert_eq!((cost_sum(&minimax), tokens_sum(&minimax)), (2.0, 200.0));
+        assert_eq!((cost_sum(&data), tokens_sum(&data)), (2.0, 200.0));
+
+        // MiniMax card switched off: every row stays on the Hermes card.
+        let (data, minimax) = hermes_priced(vec![ev("MiniMax-M3", "minimax-oauth", "", 2.0, 500.0)], false);
+        assert_eq!(tokens_sum(&minimax), 0.0);
+        assert_eq!((cost_sum(&data), tokens_sum(&data)), (2.0, 500.0));
     }
 
     // ---- Codex: child-session replay gate --------------------------------
@@ -6526,7 +6583,7 @@ mod tests {
     #[test]
     #[ignore]
     fn spend_live_dump() {
-        for sp in collect(None) {
+        for sp in collect(None, true) {
             println!(
                 "{}: today ${:.2}/{:.1}M | yesterday ${:.2} | 30d ${:.2} | unpriced {} {:?}",
                 sp.id,
@@ -6896,7 +6953,7 @@ mod tests {
             "deepseek-account",
             "deepseek-flash",
             1_000_000.0,
-        )]);
+        )], true);
         assert!((total(&ds) - 0.753).abs() < 1e-9, "{}", total(&ds));
 
         // Friday 02:00 UTC — peak window: 2x the card.
@@ -6905,7 +6962,7 @@ mod tests {
             "deepseek-official",
             "deepseek-flash",
             1_000_000.0,
-        )]);
+        )], true);
         assert!((total(&ds) - 1.506).abs() < 1e-9, "{}", total(&ds));
 
         // An aihubmix route stays on the card at the gateway price
@@ -6915,7 +6972,7 @@ mod tests {
             "aihubmix",
             "deepseek-v4.1-flash-1017",
             0.0,
-        )]);
+        )], true);
         assert!((total(&ds) - 0.775).abs() < 1e-9, "{}", total(&ds));
         assert!(ds.days.keys().all(|(_, m)| m == "deepseek-v4.1-flash-1017"));
 
@@ -6926,7 +6983,7 @@ mod tests {
             "aihubmix",
             "MiniMax-M3.1-Flash",
             0.0,
-        )]);
+        )], true);
         assert!((total(&ds) - 0.825).abs() < 1e-9, "{}", total(&ds));
         assert!(ds.days.keys().all(|(_, m)| m == "MiniMax-M3.1-Flash"));
 
@@ -6937,7 +6994,7 @@ mod tests {
             "aihubmix",
             "tencent/hy4",
             0.0,
-        )]);
+        )], true);
         assert!((total(&ds) - 3.5293).abs() < 1e-9, "{}", total(&ds));
         assert!(ds.days.keys().all(|(_, m)| m == "tencent/hy4"));
 
@@ -6949,7 +7006,7 @@ mod tests {
             "openrouter",
             "pane-test-foreign-model",
             0.0,
-        )]);
+        )], true);
         assert_eq!(tokens_sum(&ds), 2_000_000.0);
         assert_eq!(ds.unpriced.get("pane-test-foreign-model"), Some(&1));
     }
@@ -7448,7 +7505,7 @@ mod tests {
                 .insert((today, format!("{tag}{PI_SEP}{model}")), (cost, 200.0));
         }
 
-        let (claude, _codex, _mix, stepfun, _minimax, plan) = pi_fold(step_code, generic);
+        let (claude, _codex, _mix, stepfun, _minimax, plan) = pi_fold(step_code, generic, true);
         // Step Code: all five rows merged once — including `other`.
         assert_eq!(tokens_sum(&stepfun), 5.0 * 100.0 + 3.0 * 200.0);
         assert!(stepfun.days.keys().any(|(_, m)| m == "step-5"));
@@ -7609,7 +7666,7 @@ mod tests {
                 );
             }
         }
-        for sp in super::collect(csv) {
+        for sp in super::collect(csv, true) {
             eprintln!(
                 "{}",
                 clip(format!(
@@ -7701,15 +7758,18 @@ mod minimax_api_routing_tests {
         assert!(minimax_api_model("minimax/MiniMax-M3.1-Flash"));
         assert!(!minimax_api_model("minimax-m4")); // a reseller's slug
         assert!(!minimax_api_model("claude-opus-5-5"));
-        // Provider recorded: a minimax* route, or the vendor spelling on a
-        // route that is not a reseller.
-        assert!(minimax_api_row("minimax", "anything"));
-        assert!(minimax_api_row("MiniMax-CN", "anything"));
-        assert!(minimax_api_row("custom", "MiniMax-M4"));
-        assert!(minimax_api_row("", "MiniMax-M4"));
-        assert!(!minimax_api_row("aihubmix", "MiniMax-M4"));
-        assert!(!minimax_api_row("openrouter", "minimax/MiniMax-M4"));
-        assert!(!minimax_api_row("deepseek", "deepseek-flash"));
+        // Provider recorded: the provider's name decides, never the model.
+        assert!(minimax_provider("minimax"));
+        assert!(minimax_provider("MiniMax-CN"));
+        assert!(!minimax_provider("custom"));
+        assert!(!minimax_provider("aihubmix"));
+        assert!(!minimax_provider("openrouter-ergo"));
+        // Hermes also records the URL: MiniMax's hosts only.
+        assert!(hermes_minimax_route("minimax-oauth", ""));
+        assert!(hermes_minimax_route("custom", "https://api.minimax.io/v1"));
+        assert!(!hermes_minimax_route("custom", ""));
+        assert!(!hermes_minimax_route("custom", "https://aihubmix.com/v1"));
+        assert!(!hermes_minimax_route("minimax", "https://notminimax.io/v1"));
     }
 
     #[test]
@@ -7755,14 +7815,21 @@ mod minimax_api_routing_tests {
         pi_line(&mut seen, &line("d", "minimax", "MiniMax-M4"), &mut step_code);
         pi_line(&mut seen, &line("e", "stepfun", "step-5"), &mut step_code);
 
-        let (_claude, _codex, aihubmix, stepfun, minimax, _plan) = pi_fold(step_code, generic);
         let tokens = |d: &FileData| d.days.values().map(|v| v.1).sum::<f64>();
+        let off = pi_fold(step_code.clone(), generic.clone(), false);
+        let (_claude, _codex, aihubmix, stepfun, minimax, _plan) = pi_fold(step_code, generic, true);
         // MiniMax's own API from either pool; the gateway and Step Code's
         // other routes keep theirs.
         assert_eq!(tokens(&minimax), 450.0);
         assert!(minimax.days.keys().all(|(_, m)| m == "MiniMax-M4"));
         assert_eq!(tokens(&aihubmix), 150.0);
         assert_eq!(tokens(&stepfun), 150.0);
+        // MiniMax card off: nothing is routed. Step Code's row counts on
+        // StepFun like any other route it drives; generic pi has no card
+        // for it, as before.
+        assert_eq!(tokens(&off.4), 0.0);
+        assert_eq!(tokens(&off.3), 300.0);
+        assert_eq!(tokens(&off.2), 150.0);
     }
 
     #[test]
@@ -7776,12 +7843,15 @@ mod minimax_api_routing_tests {
             cache_read: 0.0,
             cache_write: 0.0,
         };
-        let (deepseek, minimax) = deepseek_harness_priced(vec![
-            ev("minimax", "MiniMax-M4"),
-            ev("custom", "MiniMax-M4"),
-            ev("deepseek", "deepseek-flash"),
-            ev("aihubmix", "minimax-m4"),
-        ]);
+        let events = || {
+            vec![
+                ev("minimax", "MiniMax-M4"),
+                ev("custom", "MiniMax-M4"),
+                ev("deepseek", "deepseek-flash"),
+                ev("aihubmix", "minimax-m4"),
+            ]
+        };
+        let (deepseek, minimax) = deepseek_harness_priced(events(), true);
         let tokens = |d: &FileData| {
             d.days.values().map(|v| v.1).sum::<f64>() + 0.0
         };
@@ -7791,9 +7861,14 @@ mod minimax_api_routing_tests {
             m.dedup();
             m
         };
+        // Only the `minimax` provider's turn moves; the same model on a
+        // custom provider is that provider's billing and stays.
         assert_eq!(models(&minimax), ["MiniMax-M4"]);
-        assert_eq!(tokens(&minimax), 3_000.0);
-        assert!(!models(&deepseek).iter().any(|m| m == "MiniMax-M4"));
-        assert_eq!(models(&deepseek).len(), 2);
+        assert_eq!(tokens(&minimax), 1_500.0);
+        assert_eq!(models(&deepseek), ["MiniMax-M4", "deepseek-flash", "minimax-m4"]);
+        // MiniMax card switched off: everything stays on the DeepSeek card.
+        let (deepseek, minimax) = deepseek_harness_priced(events(), false);
+        assert!(models(&minimax).is_empty());
+        assert_eq!(models(&deepseek).len(), 3);
     }
 }

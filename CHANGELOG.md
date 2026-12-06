@@ -51,9 +51,10 @@
   fully on the StepFun card. One exception: usage billed by MiniMax's
   own API counts on the MiniMax card wherever you run it — Claude Code
   and Hermes as before, and now also oh-my-pi / pi, Step Code and the
-  DeepSeek app. MiniMax models bought through a gateway (AihubMix,
-  OpenRouter) stay with that gateway or app, and OpenCode rows stay on
-  the OpenCode card.
+  DeepSeek app. That only applies while the MiniMax card is switched
+  on; with it off, the usage stays on the app's card. MiniMax models
+  bought through a gateway (AihubMix, OpenRouter) stay with that
+  gateway or app, and OpenCode rows stay on the OpenCode card.
 - The Claude/Codex weekly-capacity estimates now exclude clearly
   foreign models — model names alone can't distinguish same-model
   BYOK, so these remain estimates, never proof of billing.
