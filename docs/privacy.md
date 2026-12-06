@@ -103,7 +103,9 @@ origins, dashboard URLs and raw responses. See [providers.md](providers.md).
 
 - **Credentials**: read from the files the official CLIs already maintain
   (see [providers.md](providers.md)); pasted API keys live in
-  `%APPDATA%\Pane\<provider>.json`. One/New API sites and keys use a
+  `%APPDATA%\Pane\<provider>.json`. Extra MiniMax account keys live in
+  `%APPDATA%\Pane\minimax-accounts.json`, written owner-only, and are
+  sent only to MiniMax's quota endpoints. One/New API sites and keys use a
   nested `%APPDATA%\Pane\onenewapi.json`, written owner-only (Windows
   protected DACL / Unix `0600`) so a permissive Pane directory cannot
   expose the secrets; Settings lists names, URLs, and

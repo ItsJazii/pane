@@ -405,6 +405,31 @@ the Grok CLI, or only the desktop app, still gets the card.
   a key with no remembered tier still shows "Coding Plan". Today / Yesterday / 30-day spend with per-model
   breakdown (the CLI's own cost_usd is preferred; catalog
   pricing otherwise).
+- **More plans:** the MiniMax field in Settings → API keys takes every
+  key. A key saved while the card already has something to read (a
+  live mcode sign-in, or a key from Settings, the environment or the
+  CLI config) is tracked as an extra plan; a key saved while it has
+  nothing becomes the card's main key, as before, and saving the field
+  empty still clears that key. Extra plans are listed under the field
+  (rename inline, Remove; unnamed ones are "Account 2", "Account 3",
+  …). Every plan shows on the one MiniMax card: the signed-in plan's
+  rows keep their names, and each extra plan adds its own rows with
+  its name after the row name — "5 Hours · Account 2", "Weekly ·
+  Account 2", "Video · Account 2". Each row is a normal row: it can
+  be hidden, moved to Show more, starred, pinned to the tray and it
+  alerts on its own. An extra plan is read with only its saved key —
+  never the mcode login, its remembered tier, the main key or an
+  environment key — against the same key endpoints (`api.minimax.io` /
+  `api.minimaxi.com` `…/token_plan/remains`). The plan chip is the
+  signed-in plan's. Spend rows and the trend are one set for the
+  card: logs do not say which key a request used. A plan whose
+  key fails is named in the card's note and its rows keep the last
+  good numbers. Switching the MiniMax card off stops the requests for
+  every plan. Keys are stored in
+  `%APPDATA%\Pane\minimax-accounts.json`, written owner-only; Settings
+  lists names only. Up to 20 extra plans; a key that is already saved,
+  or that is the card's main key, is refused. Removing a plan drops
+  its rows, their saved settings and its cached data.
 
 ## OpenRouter
 

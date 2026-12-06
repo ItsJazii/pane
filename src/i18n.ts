@@ -11,6 +11,11 @@ const en: Dict = {
   "settings.sub2api": "Sub2API sites",
   "settings.sub2apiNote": "Add Sub2API sites and keys without a remote check. Keys stay on this PC (%APPDATA%\\Pane\\sub2api.json) and are sent only to that site's /v1/usage. Shared wallets and subscriptions are shown separately for each key.",
   "settings.sub2apiFamily": "Show Sub2API cards",
+  "settings.minimaxAccountRemove": "Remove",
+  "settings.minimaxAccountNameTip": "Account name — edit it and press Enter to rename",
+  "footer.minimaxAccountAdded": "{name} added",
+  "footer.minimaxAccountRemoved": "{name} removed",
+  "footer.minimaxAccountFailed": "MiniMax account: {err}",
   "settings.siteInvalidUrl": "Invalid site URL",
   "footer.sub2apiFailed": "Sub2API: {err}",
   "metric.primaryQuota": "Current primary metric",
@@ -145,7 +150,7 @@ const en: Dict = {
     "Stored only on this PC (%APPDATA%\\Pane). Leave empty and save to remove.",
   "settings.save": "Save",
   "settings.keyPlaceholder": "API key",
-  "settings.keyPhMinimax": "API key (auto-detected from CLI)",
+  "settings.keyPhMinimax": "API key — save one for each extra plan",
   "settings.keyPhMoonshot": "sk-… (platform.kimi.ai key)",
   "settings.keyPhKimi": "Kimi For Coding plan key (if you don't use kimi login)",
   "settings.keyPhCodebuff": "API key (auto-detected from CLI)",
@@ -448,6 +453,11 @@ const zh: Dict = {
   "settings.sub2api": "Sub2API 站点",
   "settings.sub2apiNote": "添加 Sub2API 站点和密钥，无需远程验证。密钥只保存在本机（%APPDATA%\\Pane\\sub2api.json），仅发送至对应站点的 /v1/usage。共享钱包和订阅按 Key 分别展示，不汇总。",
   "settings.sub2apiFamily": "显示 Sub2API 卡片",
+  "settings.minimaxAccountRemove": "移除",
+  "settings.minimaxAccountNameTip": "账号名称 — 修改后按回车重命名",
+  "footer.minimaxAccountAdded": "已添加 {name}",
+  "footer.minimaxAccountRemoved": "已移除 {name}",
+  "footer.minimaxAccountFailed": "MiniMax 账号：{err}",
   "settings.siteInvalidUrl": "站点地址格式无效",
   "footer.sub2apiFailed": "Sub2API：{err}",
   "metric.primaryQuota": "当前主指标",
@@ -580,7 +590,7 @@ const zh: Dict = {
     "只存在这台电脑上（%APPDATA%\\Pane）。留空再保存即可删除。",
   "settings.save": "保存",
   "settings.keyPlaceholder": "API 密钥",
-  "settings.keyPhMinimax": "API 密钥（可从 CLI 自动读取）",
+  "settings.keyPhMinimax": "API 密钥 — 每个额外套餐保存一个",
   "settings.keyPhMoonshot": "sk-…（platform.kimi.ai 密钥）",
   "settings.keyPhKimi": "Kimi For Coding 订阅密钥（未用 kimi login 时填写）",
   "settings.keyPhCodebuff": "API 密钥（可从 CLI 自动读取）",
@@ -896,6 +906,11 @@ const ru: Dict = {
   "footer.refreshFailed": "Ошибка обновления: {err}",
   "footer.keySaved": "Ключ {name} сохранён",
   "footer.keySaveFailed": "Не удалось сохранить ключ: {err}",
+  "settings.minimaxAccountRemove": "Удалить",
+  "settings.minimaxAccountNameTip": "Название аккаунта — измените и нажмите Enter, чтобы переименовать",
+  "footer.minimaxAccountAdded": "Добавлено: {name}",
+  "footer.minimaxAccountRemoved": "Удалено: {name}",
+  "footer.minimaxAccountFailed": "Аккаунт MiniMax: {err}",
   "footer.shortcutSaved": "Ярлык сохранён",
   "footer.shortcutCleared": "Ярлык сброшен",
   "footer.proxySaved": "Прокси сохранён — заработает после перезапуска",
@@ -976,7 +991,7 @@ const ru: Dict = {
     "Хранятся только на этом ПК (%APPDATA%\\Pane). Оставьте пустым и сохраните, чтобы удалить.",
   "settings.save": "Сохранить",
   "settings.keyPlaceholder": "Ключ API",
-  "settings.keyPhMinimax": "Ключ API (можно взять из CLI)",
+  "settings.keyPhMinimax": "Ключ API — по одному на каждый дополнительный тариф",
   "settings.keyPhMoonshot": "sk-… (ключ platform.kimi.ai)",
   "settings.keyPhKimi": "Ключ подписки Kimi For Coding (если не используете kimi login)",
   "settings.keyPhCodebuff": "Ключ API (можно взять из CLI)",
@@ -1363,6 +1378,11 @@ export function displayMetricLabel(label: string): string {
   if (label.endsWith(" weekly")) {
     return t("metric.modelWeekly", { model: label.slice(0, -7) });
   }
+  // "5 Hours · Account 2" (an extra MiniMax plan's row): translate the
+  // row name, keep the account's name.
+  const at = label.indexOf(" · ");
+  const baseKey = at > 0 ? METRIC_KEYS[label.slice(0, at)] : undefined;
+  if (baseKey) return `${t(baseKey)}${label.slice(at)}`;
   return label;
 }
 

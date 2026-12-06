@@ -174,7 +174,7 @@ Antigravity, выгрузка использования Grok Build, MiniMax CLI
 | Grok (Grok Build, Grok CLI) | Одна карточка для обоих входов: `%USERPROFILE%\.grok\auth.json` + API оплаты и подписок Grok (недельный пул); локальная база состояния настольного приложения Grok Build (бывший Cursor) + RPC использования (индикаторы тарифа), а `cursor.com/api/usage-summary` поддерживает их актуальность, когда сервер RPC недоступен |
 | Devin (Devin CLI) | `%APPDATA%\devin\credentials.toml` + GetUserStatus RPC; локальное хранилище сессий CLI для расходов |
 | Droid (Factory CLI) | Вход Droid CLI (`~/.factory/auth.v2.keyring`, только чтение) + API лимитов Factory; локальные сессии `~/.factory/sessions` для расходов |
-| MiniMax | API-ключ (настройки, переменная окружения или конфигурация CLI) + API тарифов с лимитами токенов |
+| MiniMax | Вход MiniMax Code или API-ключ (настройки, переменная окружения или конфигурация CLI) + API тарифов с лимитами токенов; дополнительные тарифы по API-ключу, у каждого свои шкалы на карточке |
 | OpenRouter | API-ключ (настройки) или ключ, сохранённый OpenCode |
 | Z.ai | API-ключ (настройки), файл ключа CLI или переменная окружения |
 | Antigravity | Локальный языковой сервер или Google Cloud Code API через Диспетчер учётных данных; локальные базы диалогов для расходов |

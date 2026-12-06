@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- **Track more than one MiniMax plan.** Save each extra plan's API key
+  in the MiniMax field (Settings → API keys). Every plan shows its own
+  bars on the MiniMax card: "5 Hours · Account 2", "Weekly · Account
+  2", and so on for each key you add (rename a plan under the field).
+  The plan you are signed in to in MiniMax Code is still tracked
+  automatically and keeps the plain "5 Hours" and "Weekly" rows.
+
 ### Changed
 - **Cursor and Grok are one Grok card.** Cursor became the Grok Build
   desktop app and now shares The X Subscription with Grok, so the two

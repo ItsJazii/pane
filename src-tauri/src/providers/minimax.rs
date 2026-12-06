@@ -76,6 +76,21 @@ fn cli_config_key(raw: &str) -> Option<String> {
     None
 }
 
+/// Whether the main `minimax` card already has something to read: a live
+/// mcode sign-in, or a key (Settings, environment, CLI config). A key
+/// saved in Settings while it does becomes an extra plan on the card; one
+/// saved while it does not becomes the card's main key.
+pub fn main_card_has_source() -> bool {
+    mcode_login().is_some() || find_api_key().is_some()
+}
+
+/// True when `key` is the key the main card already resolves (Settings,
+/// environment or CLI config) — saving it again must not add the same
+/// plan a second time.
+pub fn is_main_key(key: &str) -> bool {
+    find_api_key().as_deref() == Some(key.trim())
+}
+
 pub async fn snapshot() -> Snapshot {
     match fetch().await {
         Ok(s) => s,
@@ -107,10 +122,42 @@ async fn fetch() -> Result<Snapshot, String> {
     }
 }
 
+/// The plan chip for a key-only fetch: the quota endpoint names no tier.
+const KEY_PLAN: &str = "Coding Plan";
+
+/// One extra plan (a further key saved in Settings): its own key, its own
+/// snapshot. Never the mcode login, its remembered tier, the main card's key
+/// or any environment key — only the key saved for this account.
+pub async fn snapshot_account(card: super::minimax_accounts::AccountCard) -> Snapshot {
+    account_snapshot(&card.id, &card.name, fetch_with_key(&card.api_key, KEY_PLAN.into()).await)
+}
+
+/// The key fetch's result under the account's own id and name.
+fn account_snapshot(id: &str, name: &str, fetched: Result<Snapshot, String>) -> Snapshot {
+    match fetched {
+        Ok(mut snap) => {
+            snap.id = id.to_string();
+            snap.name = name.to_string();
+            snap
+        }
+        // Every key endpoint answers a wrong or revoked key with code 1004
+        // and wording about cookies or headers that points nowhere.
+        Err(e) if e.contains("(code 1004)") => Snapshot::error(
+            id,
+            name,
+            "MiniMax did not accept this API key (code 1004) — remove it in Settings and save it again".into(),
+        ),
+        Err(e) => Snapshot::error(id, name, e),
+    }
+}
+
 async fn fetch_via_key(key: &str) -> Result<Snapshot, String> {
     // When an mcode login was seen before its token lapsed, keep its plan
     // tier on the chip instead of flipping back to "Coding Plan".
-    let plan = remembered_tier().unwrap_or_else(|| "Coding Plan".into());
+    fetch_with_key(key, remembered_tier().unwrap_or_else(|| KEY_PLAN.into())).await
+}
+
+async fn fetch_with_key(key: &str, plan: String) -> Result<Snapshot, String> {
     let mut last_error = String::from("quota endpoint unreachable");
     for endpoint in ENDPOINTS {
         let resp = match super::http()
@@ -1672,5 +1719,44 @@ mod tests {
         } else {
             eprintln!("spend: no minimax entry");
         }
+    }
+}
+
+#[cfg(test)]
+mod account_card_tests {
+    use super::{account_snapshot, parse_remains, KEY_PLAN};
+    use serde_json::json;
+
+    #[test]
+    fn an_account_fetch_lands_on_its_own_card() {
+        let doc = json!({ "model_remains": [{
+            "model_name": "MiniMax-M2",
+            "current_interval_total_count": 1000, "current_interval_usage_count": 750,
+            "current_weekly_remaining_percent": 60.0, "current_weekly_status": 1,
+        }]});
+        let fetched = parse_remains(&doc, Some(KEY_PLAN.into())).ok_or_else(|| "no rows".to_string());
+        let snap = account_snapshot("minimax@abc", "MiniMax · Work", fetched);
+        assert_eq!((snap.id.as_str(), snap.name.as_str()), ("minimax@abc", "MiniMax · Work"));
+        assert_eq!(snap.status, "ok");
+        assert_eq!(snap.plan.as_deref(), Some("Coding Plan"));
+        let labels: Vec<&str> = snap.metrics.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["5 Hours", "Weekly"]);
+        assert_eq!(snap.metrics[0].used_percent, Some(25.0));
+    }
+
+    #[test]
+    fn an_account_error_stays_on_its_own_card() {
+        // The vendor's own wording for a wrong key, as every endpoint
+        // answers it today.
+        let rejected = Err("MiniMax: cookie is missing, log in again (code 1004)".to_string());
+        let snap = account_snapshot("minimax@abc", "MiniMax · Work", rejected);
+        assert_eq!((snap.id.as_str(), snap.name.as_str()), ("minimax@abc", "MiniMax · Work"));
+        assert_eq!(snap.status, "error");
+        let msg = snap.error.as_deref().unwrap();
+        assert!(msg.contains("did not accept this API key") && msg.contains("Settings"), "{msg}");
+
+        // Anything else passes through untouched.
+        let other = account_snapshot("minimax@abc", "MiniMax · Work", Err("quota endpoint: HTTP 503".into()));
+        assert_eq!(other.error.as_deref(), Some("quota endpoint: HTTP 503"));
     }
 }
