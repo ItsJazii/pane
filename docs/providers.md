@@ -431,9 +431,9 @@ the Grok CLI, or only the desktop app, still gets the card.
   nothing becomes the card's main key, as before, and saving the field
   empty still clears that key. While an mcode sign-in is live it feeds
   the card's own rows, so any key can be added as a plan — including
-  one that is also saved or exported as the fallback key; with no
-  sign-in, re-saving the key that feeds the card's rows just saves it
-  again. Extra plans are listed under the field (rename inline, Remove;
+  one that is also saved or exported as the fallback key (it stops
+  being the fallback); with no sign-in, re-saving the key that feeds
+  the card's rows just saves it again. Extra plans are listed under the field (rename inline, Remove;
   unnamed ones are "Account 2", "Account 3", …). Every plan shows on
   the one MiniMax card: the signed-in plan's rows keep their names, and
   each extra plan adds its own rows with its name after the row name —
@@ -450,11 +450,12 @@ the Grok CLI, or only the desktop app, still gets the card.
   fails keeps its last good numbers and the card is marked Outdated,
   with the plan named in the note; with nothing cached it shows one
   row instead, "Plan · <name>" — "Key not accepted" or "Can't
-  refresh". One key never feeds two sets of rows: a key already saved
-  as a plan is refused if saved again (as a plan or as the main key),
-  a plan whose key is currently the one behind the card's own rows is
-  not fetched a second time, and a failing sign-in does not fall back
-  to a key that is tracked as a plan. Switching the MiniMax card off
+  refresh". One key never feeds two sets of rows: a key saved as a plan
+  always shows as that plan, under its named rows, and the card's own
+  rows never use it — a failing or lapsed sign-in does not fall back to
+  it, and with nothing else to read the card shows the plans alone.
+  Saving such a key again is refused, and adding the current fallback
+  key as a plan drops the card's cached own rows. Switching the MiniMax card off
   stops the requests for every plan. Keys are stored in
   `%APPDATA%\Pane\minimax-accounts.json`, written owner-only; Settings
   lists names only. Up to 20 extra plans. Plan names cannot contain

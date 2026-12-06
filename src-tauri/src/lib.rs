@@ -2431,7 +2431,7 @@ async fn fetch_usage(
     }
     // Extra MiniMax plans (Settings): one fetch per saved plan key; their
     // rows are folded onto the MiniMax card below.
-    for card in providers::minimax::extra_plan_cards() {
+    for card in providers::minimax_accounts::cards() {
         let (id, name) = (card.id.clone(), card.name.clone());
         futs.push((
             id.clone(),
@@ -3040,7 +3040,7 @@ fn cached_usage() -> Vec<providers::Snapshot> {
     let configured_sub2api: HashSet<String> = providers::sub2api::key_cards()
         .map(|cards| cards.into_iter().map(|card| card.id).collect())
         .unwrap_or_default();
-    let configured_minimax: HashSet<String> = providers::minimax::extra_plan_cards()
+    let configured_minimax: HashSet<String> = providers::minimax_accounts::cards()
         .into_iter()
         .map(|card| card.id)
         .collect();
@@ -3351,8 +3351,8 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
         return Ok(MinimaxKeySave::Main);
     }
     // A key already tracked as an extra plan is refused wherever it would
-    // have gone — as a second extra plan or as the main key — so one key
-    // never feeds two sets of rows.
+    // have gone — as a second extra plan or as the main key. It keeps
+    // showing as that plan.
     if let Some(name) = providers::minimax_accounts::plan_name_for_key(key)? {
         return Err(format!("this API key is already saved as \"{name}\""));
     }
@@ -3363,7 +3363,19 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
     ) {
         return Ok(MinimaxKeySave::Main);
     }
-    providers::minimax_accounts::add("", key).map(|account| MinimaxKeySave::Account { account })
+    // When this key is also the card's fallback key (Settings, environment
+    // or CLI config), it shows as its plan from now on and the card's own
+    // rows stop using it. A cached main snapshot may have been read with
+    // it: drop that — and refuse the write-back of a fetch already in
+    // flight — or the same quota would linger under the plain rows next
+    // to the plan's named ones.
+    let was_fallback = providers::minimax::is_resolved_key(key);
+    let _mutation = was_fallback.then(|| KeyCardMutationGuard::begin(vec!["minimax".into()]));
+    let account = providers::minimax_accounts::add("", key)?;
+    if was_fallback {
+        forget_provider_snapshot("minimax")?;
+    }
+    Ok(MinimaxKeySave::Account { account })
 }
 
 #[tauri::command]

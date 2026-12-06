@@ -30,13 +30,34 @@ const ENDPOINTS: [&str; 4] = [
     "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
 ];
 
+/// The key for the card's own rows: Settings, environment or CLI config
+/// — unless that key is saved as an extra plan. A plan key always shows
+/// as that plan (its named rows, fetched once under its own id); the
+/// card's own rows never use it, so one key never draws two sets of rows
+/// and a plan's rows keep their names whatever happens to the sign-in.
 fn find_api_key() -> Option<String> {
+    key_not_a_plan(resolved_api_key(), super::minimax_accounts::has_key)
+}
+
+fn key_not_a_plan(key: Option<String>, is_plan: impl Fn(&str) -> bool) -> Option<String> {
+    key.filter(|k| !is_plan(k))
+}
+
+/// The key Settings, the environment or the CLI config resolves to,
+/// whether or not it is also saved as a plan.
+fn resolved_api_key() -> Option<String> {
     if let Some(key) = super::stored_api_key(ID, &["MINIMAX_API_KEY"]) {
         return Some(key);
     }
     let path = dirs::home_dir()?.join(".minimax").join("config.yaml");
     let raw = std::fs::read_to_string(path).ok()?;
     cli_config_key(&raw)
+}
+
+/// True when `key` is what Settings, the environment or the CLI config
+/// resolves to — the key a cached main snapshot may have been read with.
+pub fn is_resolved_key(key: &str) -> bool {
+    resolved_api_key().as_deref() == Some(key.trim())
 }
 
 /// The MiniMax Agent CLI key at exactly provider.minimax.options.apiKey —
@@ -86,7 +107,8 @@ pub fn main_card_has_source() -> bool {
 
 /// The key that feeds the card's own rows right now. None while a
 /// MiniMax Code sign-in is live: the login feeds them then, and a key
-/// (Settings, environment, CLI config) is only its fallback.
+/// (Settings, environment, CLI config) is only its fallback. Never a key
+/// that is saved as a plan.
 pub fn main_rows_key() -> Option<String> {
     if mcode_login().is_some() {
         None
@@ -99,18 +121,6 @@ pub fn main_rows_key() -> Option<String> {
 /// it again must not add the same plan a second time.
 pub fn is_main_key(key: &str) -> bool {
     main_rows_key().as_deref() == Some(key.trim())
-}
-
-/// The extra plans to fetch this refresh: every saved plan key except one
-/// that is, right now, also the key behind the card's own rows (the
-/// environment or CLI key can become that when a sign-in lapses) — its
-/// quota is already on the card.
-pub fn extra_plan_cards() -> Vec<super::minimax_accounts::AccountCard> {
-    let main = main_rows_key();
-    super::minimax_accounts::cards()
-        .into_iter()
-        .filter(|card| main.as_deref() != Some(card.api_key.as_str()))
-        .collect()
 }
 
 pub async fn snapshot() -> Snapshot {
@@ -126,12 +136,9 @@ async fn fetch() -> Result<Snapshot, String> {
         match fetch_via_mcode(&login).await {
             Ok(s) => return Ok(s),
             Err(e) => {
-                // A key that is also tracked as an extra plan already
-                // shows as that plan; falling back to it here would draw
-                // the same plan twice.
-                if let Some(key) = key.filter(|k| !super::minimax_accounts::has_key(k)) {
+                if let Some(key) = &key {
                     eprintln!("[pane] minimax: mcode login: {e}");
-                    return fetch_via_key(&key).await;
+                    return fetch_via_key(key).await;
                 }
                 return Err(e);
             }
@@ -1749,8 +1756,18 @@ mod tests {
 
 #[cfg(test)]
 mod account_card_tests {
-    use super::{account_snapshot, parse_remains, KEY_PLAN};
+    use super::{account_snapshot, key_not_a_plan, parse_remains, KEY_PLAN};
     use serde_json::json;
+
+    #[test]
+    fn a_plan_key_never_feeds_the_cards_own_rows() {
+        let is_plan = |k: &str| k == "sk-work";
+        // The resolved key is saved as a plan: the card's own rows have no
+        // key (no fallback, no second fetch) and the plan keeps its rows.
+        assert_eq!(key_not_a_plan(Some("sk-work".into()), is_plan), None);
+        assert_eq!(key_not_a_plan(Some("sk-main".into()), is_plan).as_deref(), Some("sk-main"));
+        assert_eq!(key_not_a_plan(None, is_plan), None);
+    }
 
     #[test]
     fn an_account_fetch_lands_on_its_own_card() {
