@@ -1978,7 +1978,7 @@ fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
     if accounts.is_empty() {
         return;
     }
-    let prefix_of = |name: &str| name.strip_prefix("MiniMax · ").unwrap_or(name).to_string();
+    let prefix_of = minimax_plan_name;
     if !all.iter().any(|s| s.id == "minimax" && s.status == "ok") {
         // Nothing signed in (or it is failing with no cache): the card
         // exists for the accounts alone. A real failure of the signed-in
@@ -2002,19 +2002,27 @@ fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
     for account in accounts {
         let name = prefix_of(&account.name);
         if account.status != "ok" {
-            // A key that fails with nothing cached has no bars to show;
-            // say which plan, once.
+            // A key that fails with nothing cached has no bars to show.
+            // One always-visible row names the plan and says why in two
+            // words; the full reason is the card's note.
+            let error = account.error.unwrap_or_else(|| "could not refresh".into());
+            let short = if error.contains("did not accept this API key") {
+                "Key not accepted"
+            } else {
+                "Can't refresh"
+            };
+            main.metrics.push(providers::Metric::text(
+                &minimax_plan_row_label("Plan", &name),
+                short.into(),
+            ));
             if main.warning.is_none() {
-                main.warning = Some(format!(
-                    "{name}: {}",
-                    account.error.unwrap_or_else(|| "could not refresh".into())
-                ));
+                main.warning = Some(format!("{name}: {error}"));
             }
             main.attempt_failed = true;
             continue;
         }
         for mut m in account.metrics {
-            m.label = format!("{} · {name}", m.label);
+            m.label = minimax_plan_row_label(&m.label, &name);
             if !main.metrics.iter().any(|x| x.label == m.label) {
                 main.metrics.push(m);
             }
@@ -2029,6 +2037,45 @@ fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
             (a, b) => a.or(b),
         };
     }
+}
+
+/// "MiniMax · Work" (an extra plan's own snapshot name) → "Work".
+fn minimax_plan_name(snapshot_name: &str) -> String {
+    snapshot_name.strip_prefix("MiniMax · ").unwrap_or(snapshot_name).to_string()
+}
+
+/// An extra plan's row on the card: "5 Hours · Work".
+fn minimax_plan_row_label(row: &str, plan: &str) -> String {
+    format!("{row} · {plan}")
+}
+
+/// What the alert engine judges for MiniMax: every plan as its own
+/// snapshot, with its own freshness. The folded card is stale as soon as
+/// one plan is, and the engine skips stale snapshots whole — a revoked
+/// key on one plan must not mute "almost out" on another. The views share
+/// the card's id and carry the card's row labels, so alert state keys
+/// (`minimax:<label>`) match what the card shows. Empty when there are no
+/// extra plans (the plain snapshot list is used as is).
+fn minimax_plan_alert_views(all: &[providers::Snapshot]) -> Vec<providers::Snapshot> {
+    let is_plan = |s: &providers::Snapshot| providers::minimax_accounts::is_account_card(&s.id);
+    if !all.iter().any(is_plan) {
+        return Vec::new();
+    }
+    all.iter()
+        .filter(|s| s.id == "minimax" || is_plan(s))
+        .map(|s| {
+            let mut view = s.clone();
+            if is_plan(s) {
+                let plan = minimax_plan_name(&s.name);
+                view.id = "minimax".into();
+                view.name = "MiniMax".into();
+                for m in &mut view.metrics {
+                    m.label = minimax_plan_row_label(&m.label, &plan);
+                }
+            }
+            view
+        })
+        .collect()
 }
 
 fn fold_moonshot_into_kimi(all: &mut Vec<providers::Snapshot>) {
@@ -2384,7 +2431,7 @@ async fn fetch_usage(
     }
     // Extra MiniMax plans (Settings): one fetch per saved plan key; their
     // rows are folded onto the MiniMax card below.
-    for card in providers::minimax_accounts::cards() {
+    for card in providers::minimax::extra_plan_cards() {
         let (id, name) = (card.id.clone(), card.name.clone());
         futs.push((
             id.clone(),
@@ -2738,7 +2785,9 @@ async fn fetch_usage(
     // One Kimi card: Session / Weekly / API. Hide the leftover Moonshot
     // wallet card whenever the plan card is actually showing.
     fold_moonshot_into_kimi(&mut all);
-    // One MiniMax card: every saved plan key shows its bars on it.
+    // One MiniMax card: every saved plan key shows its bars on it. Alerts
+    // still judge each plan separately — taken before the fold.
+    let minimax_alert_views = minimax_plan_alert_views(&all);
     fold_minimax_accounts_into_main(&mut all);
     // One Grok card: the Grok Build desktop source joins the Grok account.
     fold_cursor_into_grok(&mut all);
@@ -2926,7 +2975,19 @@ async fn fetch_usage(
         tauri::async_runtime::spawn(telemetry::record(true, snap, outcomes));
     }
 
-    for alert in alerts::evaluate(&all, &cfg) {
+    let alert_snapshots: std::borrow::Cow<'_, [providers::Snapshot]> =
+        if minimax_alert_views.is_empty() || !all.iter().any(|s| s.id == "minimax") {
+            std::borrow::Cow::Borrowed(&all)
+        } else {
+            std::borrow::Cow::Owned(
+                all.iter()
+                    .filter(|s| s.id != "minimax")
+                    .cloned()
+                    .chain(minimax_alert_views)
+                    .collect(),
+            )
+        };
+    for alert in alerts::evaluate(&alert_snapshots, &cfg) {
         use tauri_plugin_notification::NotificationExt;
         let _ = app
             .notification()
@@ -2979,7 +3040,7 @@ fn cached_usage() -> Vec<providers::Snapshot> {
     let configured_sub2api: HashSet<String> = providers::sub2api::key_cards()
         .map(|cards| cards.into_iter().map(|card| card.id).collect())
         .unwrap_or_default();
-    let configured_minimax: HashSet<String> = providers::minimax_accounts::cards()
+    let configured_minimax: HashSet<String> = providers::minimax::extra_plan_cards()
         .into_iter()
         .map(|card| card.id)
         .collect();
@@ -3266,9 +3327,12 @@ enum MinimaxKeySave {
 }
 
 /// Whether a key saved in the MiniMax field becomes an extra plan on
-/// the card. It does when the main card already has a source (mcode sign-in
-/// or a key) and this is not that card's own saved key; an empty field
-/// (clear) and a first key with nothing else to read go to the main card.
+/// the card. It does when the card already has a source (mcode sign-in or
+/// a key) and this is not the key feeding the card's own rows right now;
+/// an empty field (clear) and a first key with nothing else to read go to
+/// the main slot. While a MiniMax Code sign-in is live it feeds the main
+/// rows, so any key — even one saved or exported as the fallback — can be
+/// tracked as a plan of its own.
 fn minimax_key_is_extra_account(key_is_empty: bool, main_has_source: bool, is_main_key: bool) -> bool {
     !key_is_empty && main_has_source && !is_main_key
 }
@@ -3279,10 +3343,19 @@ fn minimax_key_is_extra_account(key_is_empty: bool, main_has_source: bool, is_ma
 #[tauri::command]
 fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
     let key = key.trim();
+    if key.is_empty() {
+        return Ok(MinimaxKeySave::Main);
+    }
+    // A key already tracked as an extra plan is refused wherever it would
+    // have gone — as a second extra plan or as the main key — so one key
+    // never feeds two sets of rows.
+    if let Some(name) = providers::minimax_accounts::plan_name_for_key(key)? {
+        return Err(format!("this API key is already saved as \"{name}\""));
+    }
     if !minimax_key_is_extra_account(
-        key.is_empty(),
+        false,
         providers::minimax::main_card_has_source(),
-        providers::minimax_accounts::is_main_card_key(key) || providers::minimax::is_main_key(key),
+        providers::minimax::is_main_key(key),
     ) {
         return Ok(MinimaxKeySave::Main);
     }
@@ -6784,8 +6857,12 @@ mod minimax_account_card_tests {
                 ("Weekly", Some(72.0)),
                 ("5 Hours · Explore", Some(3.0)),
                 ("Weekly · Explore", Some(1.0)),
+                ("Plan · Work", None),
             ]
         );
+        // The failing key gets one visible row saying why, in two words.
+        let failed = card.metrics.last().unwrap();
+        assert_eq!((failed.kind.as_str(), failed.value.as_deref()), ("text", Some("Key not accepted")));
         assert_eq!(card.plan.as_deref(), Some("Build"));
         // The failing key is named, and the card is not marked broken.
         assert_eq!(card.status, "ok");
@@ -6817,6 +6894,26 @@ mod minimax_account_card_tests {
         let mut all = vec![Snapshot::no_credentials("minimax", "MiniMax", "x")];
         fold_minimax_accounts_into_main(&mut all);
         assert_eq!(all[0].status, "no_credentials");
+    }
+
+    #[test]
+    fn alerts_judge_each_plan_on_its_own_freshness() {
+        use super::minimax_plan_alert_views;
+        use crate::providers::{Metric, Snapshot};
+        let bars = |week: f64| vec![Metric::progress("Weekly", week, None)];
+        let main = Snapshot::ok("minimax", "MiniMax", None, bars(95.0));
+        let mut work = Snapshot::ok("minimax@w", "MiniMax · Work", None, bars(10.0));
+        work.stale = true; // revoked key, last-good numbers
+        let all = vec![Snapshot::ok("claude", "Claude", None, vec![]), main, work];
+        let views = minimax_plan_alert_views(&all);
+        // One view per plan, all under the card's id, each with its own
+        // freshness and the labels the card shows.
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|v| v.id == "minimax" && v.name == "MiniMax"));
+        assert_eq!((views[0].stale, views[0].metrics[0].label.as_str()), (false, "Weekly"));
+        assert_eq!((views[1].stale, views[1].metrics[0].label.as_str()), (true, "Weekly · Work"));
+        // No extra plans: the plain list is used, no views.
+        assert!(minimax_plan_alert_views(&all[..2]).is_empty());
     }
 
     #[test]

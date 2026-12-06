@@ -114,17 +114,22 @@ fn dto(record: &Record) -> AccountDto {
 }
 
 /// A display name: control characters dropped, whitespace collapsed,
-/// capped in length. The middle dot is the separator in a plan's row
-/// names ("5 Hours · Work"), so a name never contains one.
+/// capped in length. The name becomes part of the plan's row labels
+/// ("5 Hours · Work"), so it never contains the characters those labels
+/// are split on: the middle dot (the label's own separator), `|`
+/// (Customize's row ids) and `::` (the tray-pin id).
 fn clean_name(raw: &str) -> String {
-    let collapsed = raw
+    let mut collapsed = raw
         .chars()
         .filter(|c| !c.is_control())
-        .map(|c| if c == '·' { '-' } else { c })
+        .map(|c| if matches!(c, '·' | '|') { '-' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    while collapsed.contains("::") {
+        collapsed = collapsed.replace("::", ":");
+    }
     collapsed.chars().take(MAX_NAME_CHARS).collect()
 }
 
@@ -156,13 +161,10 @@ fn assign_name(doc: &mut StoreFile, raw: &str, except: Option<&str>) -> Result<S
     }
 }
 
-/// The key the main `minimax` card would use from Pane's own key file —
-/// adding it again here would only draw the same account twice.
-fn main_card_key(dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join(format!("{FAMILY}.json"))).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let key = doc.get("apiKey")?.as_str()?.trim();
-    (!key.is_empty()).then(|| key.to_string())
+/// The name of the saved plan that uses `key`, if any.
+pub fn plan_name_for_key_in(dir: &Path, key: &str) -> Result<Option<String>, String> {
+    let key = key.trim();
+    Ok(load(dir)?.accounts.into_iter().find(|a| a.api_key == key).map(|a| a.name))
 }
 
 pub fn list_in(dir: &Path) -> Result<Vec<AccountDto>, String> {
@@ -183,9 +185,6 @@ pub fn add_in(dir: &Path, name: &str, api_key: &str) -> Result<AccountDto, Strin
     }
     if doc.accounts.iter().any(|a| a.api_key == key) {
         return Err("this API key is already added".into());
-    }
-    if main_card_key(dir).as_deref() == Some(key) {
-        return Err("this API key is already used by the main MiniMax card".into());
     }
     let name = assign_name(&mut doc, name, None)?;
     let occupied: HashSet<String> = doc.accounts.iter().map(|a| a.id.clone()).collect();
@@ -239,9 +238,14 @@ pub fn cards_in(dir: &Path) -> Result<Vec<AccountCard>, String> {
         .collect())
 }
 
-/// True when `key` is the one saved for the main `minimax` card.
-pub fn is_main_card_key(key: &str) -> bool {
-    main_card_key(&super::config_dir()).as_deref() == Some(key.trim())
+pub fn plan_name_for_key(key: &str) -> Result<Option<String>, String> {
+    plan_name_for_key_in(&super::config_dir(), key)
+}
+
+/// Whether `key` is saved as an extra plan. An unreadable store counts as
+/// "no" — the caller's fallback then behaves as it did before plans.
+pub fn has_key(key: &str) -> bool {
+    plan_name_for_key(key).ok().flatten().is_some()
 }
 
 pub fn list() -> Result<Vec<AccountDto>, String> {
@@ -341,10 +345,9 @@ mod tests {
         assert!(dup.contains("already added"), "{dup}");
         assert!(add_in(&dir, "ONE", "sk-cp-other-000000000").unwrap_err().contains("name"));
 
-        // The key the main card already uses would draw that account twice.
-        std::fs::write(dir.join("minimax.json"), r#"{"apiKey":"sk-cp-main-0000000000"}"#).unwrap();
-        let main = add_in(&dir, "three", "sk-cp-main-0000000000").unwrap_err();
-        assert!(main.contains("main MiniMax card"), "{main}");
+        // Looking a key up gives its plan's name, and nothing for others.
+        assert_eq!(plan_name_for_key_in(&dir, " sk-cp-dup-00000000000 ").unwrap().as_deref(), Some("one"));
+        assert_eq!(plan_name_for_key_in(&dir, "sk-cp-other-000000000").unwrap(), None);
         assert_eq!(list_in(&dir).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -365,6 +368,9 @@ mod tests {
         assert_eq!(ctl.name, "abc");
         let dot = add_in(&dir2, "My · Work", "sk-cp-dot-00000000000").unwrap();
         assert_eq!(dot.name, "My - Work");
+        // Customize splits row ids on `|`, the tray pin on `::`.
+        let split = add_in(&dir2, "a|b::::c:d", "sk-cp-split-000000000").unwrap();
+        assert_eq!(split.name, "a-b:c:d");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }

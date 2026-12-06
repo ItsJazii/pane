@@ -1081,7 +1081,9 @@ function ensureLayout(): void {
         } else {
           L.metricOrder.push(m.label);
         }
-        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used") L.onDemand.push(m.label);
+        // ("Plan · <name>" is a MiniMax plan whose key is failing — it must
+        // stay in view, not behind Show more.)
+        if (providerFamily(s.id) === "sub2api" ? sub2ApiOnDemand(m.label) : m.kind !== "progress" && m.kind !== "share" && m.label !== "Used" && !m.label.startsWith("Plan · ")) L.onDemand.push(m.label);
         changed = true;
       }
       // Do not yank an existing progress row out of Show more or shuffle
