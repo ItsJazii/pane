@@ -43,12 +43,17 @@
   monitor it opens on.
 - **Spend belongs to the app that used it, not the vendor that billed
   it.** Every model a CLI drives — first-party, BYOK, gateway, router —
-  now counts toward that app's own card: step-* and aihubmix/qwen/
-  MiniMax/Kimi rows used inside Claude Code, Codex, OpenCode, Hermes,
-  DeepSeek Harness or Kimi Code stay on their source card, priced by
-  the route that served them. pi and oh-my-pi rows keep landing on the
-  card of the account they billed, and Step Code (StepFun's own CLI)
-  counts fully on the StepFun card.
+  now counts toward that app's own card: step-* and aihubmix/qwen/Kimi
+  rows used inside Claude Code, Codex, OpenCode, Hermes, DeepSeek
+  Harness or Kimi Code stay on their source card, priced by the route
+  that served them. pi and oh-my-pi rows keep landing on the card of
+  the account they billed, and Step Code (StepFun's own CLI) counts
+  fully on the StepFun card. One exception: usage billed by MiniMax's
+  own API counts on the MiniMax card wherever you run it — Claude Code
+  and Hermes as before, and now also oh-my-pi / pi, Step Code and the
+  DeepSeek app. MiniMax models bought through a gateway (AihubMix,
+  OpenRouter) stay with that gateway or app, and OpenCode rows stay on
+  the OpenCode card.
 - The Claude/Codex weekly-capacity estimates now exclude clearly
   foreign models — model names alone can't distinguish same-model
   BYOK, so these remain estimates, never proof of billing.
