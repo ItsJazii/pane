@@ -35,9 +35,11 @@ guessed dollar amount.
 One ground rule for every card: **spend belongs to the app that used it,
 not to the vendor that billed it.** Every model a CLI drives — first-party,
 BYOK, gateway, router — counts toward that app's own card, priced by the
-route that served it. The only exceptions are usage-sharing agents: pi /
+route that served it. The exceptions are usage-sharing agents — pi /
 oh-my-pi rows land on the card of the account each message billed, and
-Step Code (StepFun's own pi fork) lands on StepFun.
+Step Code (StepFun's own pi fork) lands on StepFun — and usage billed by
+MiniMax's own API, which counts on the MiniMax card wherever it ran
+while that card is switched on (see [MiniMax](#minimax)).
 
 ---
 
@@ -87,10 +89,12 @@ Step Code (StepFun's own pi fork) lands on StepFun.
   name than the one Claude Code asked for; when the logged name has no
   price, the row is priced and named by the log line's
   `requestedModel` instead.
-  Sessions Claude Code runs against MiniMax's or AihubMix's
-  Anthropic-compatible endpoints (`ANTHROPIC_BASE_URL`) stay on this card
-  too — BYOK usage inside the app counts as the app's usage, priced by
-  the route that served it.
+  Sessions Claude Code runs against AihubMix's Anthropic-compatible
+  endpoint (`ANTHROPIC_BASE_URL`) stay on this card too — BYOK usage
+  inside the app counts as the app's usage, priced by the route that
+  served it. Sessions run against MiniMax's own endpoint (`MiniMax-…`
+  models) count on the MiniMax card instead while that card is switched
+  on.
 - **Weekly capacity row:** while the Weekly window runs, Pane sums what
   this card's logs recorded inside it and estimates what 100% of the
   limit is worth — tokens plus API-equivalent dollars (list prices, not
@@ -380,10 +384,25 @@ the Grok CLI, or only the desktop app, still gets the card.
   token_usage table, frozen July 2026 but still read for its history)
   plus mcode's `%USERPROFILE%\.minimax\v2\sqlite\runtime-state.sqlite`
   (`local_runtime_token_usage`, model joined from the turn's assistant
-  `context_usage_telemetry`). Claude Code sessions run against MiniMax's
-  Anthropic-compatible endpoint log MiniMax models into `~\.claude\projects\`
-  — they count on the Claude card (the app's own usage), priced at
-  MiniMax's rates.
+  `context_usage_telemetry`). Usage billed by MiniMax's own API in other apps counts on this
+  card too, wherever it was run: Claude Code sessions pointed at
+  MiniMax's Anthropic-compatible endpoint (`MiniMax-…` models in
+  `~\.claude\projects\`), pi / oh-my-pi / Step Code rows with a
+  `minimax*` provider, DeepSeek-app and Hermes rows on a MiniMax route.
+  Those rows leave the app's card, so nothing is counted twice — and
+  only while the MiniMax card is switched on; with it off they stay on
+  the app's card, so a hidden card never swallows spend. Where a log
+  names the provider (pi, DeepSeek Harness, Hermes), the name decides:
+  a row counts when the provider is `minimax*`, never because of its
+  model name. Hermes also records the base URL, which wins: MiniMax's
+  own hosts (`minimax.io`, `minimaxi.com`) count, any other host — a
+  pasted AihubMix URL, another gateway — does not. Claude Code logs
+  name no provider or endpoint, so there the model's spelling decides:
+  `MiniMax-…`, the vendor's own spelling, is taken to be MiniMax's API
+  (a best guess — a gateway that serves the model under that exact name
+  is indistinguishable), while resellers' own slugs (`minimax-m4` on
+  AihubMix, `minimax/…` on OpenRouter) stay with the gateway or the
+  app. OpenCode rows stay on the OpenCode card.
 - **Calls:** via the mcode login — `agent.minimax.io` matrix POST
   `user/get_user_extra_info` with mcode's request signing
   (`yy`/`x-timestamp`/`x-signature`; required — without a default
@@ -505,7 +524,9 @@ the Grok CLI, or only the desktop app, still gets the card.
   and API key alike) price at DeepSeek's official platform rates,
   `aihubmix` routes price at the gateway's own card, and other billing
   providers are priced by their logged model — tokens counted unpriced
-  when no source knows them, never skipped. With no pasted key, a machine that has Harness sessions
+  when no source knows them, never skipped. The one route that leaves
+  the card is MiniMax's own API (a `minimax*` provider): those turns
+  count on the MiniMax card while that card is switched on. With no pasted key, a machine that has Harness sessions
   still gets a DeepSeek card — plan chip "Harness" — whose only section
   is that local spend.
 
@@ -648,9 +669,12 @@ the Grok CLI, or only the desktop app, still gets the card.
   billing backends (AihubMix, MiniMax, a custom URL, …), and session count.
   Hermes's internal title/approval tasks still count toward real usage but
   do not replace that model summary. Today / Yesterday / Last 30 Days spend
-  (with a per-model breakdown on hover) sits behind Show more. Every
-  billing route lands on this card — MiniMax, OpenRouter, AihubMix, a
-  custom OpenAI-compatible URL; the route only scopes the price. Scoped
+  (with a per-model breakdown on hover) sits behind Show more. Billing
+  routes land on this card — OpenRouter, AihubMix, a custom
+  OpenAI-compatible URL; the route only scopes the price — except
+  MiniMax's own API (a `minimax*` provider, or a base URL at MiniMax's
+  own host), whose rows count on the MiniMax card while it is switched
+  on. Scoped
   AihubMix pricing covers HY4 Preview, Qwen3.8 Flash, and the dated
   Qwen3.8-Max-0902 spellings without leaking those gateway rates to other
   routes.

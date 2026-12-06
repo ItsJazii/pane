@@ -3123,7 +3123,11 @@ async fn fetch_spend() -> Vec<spend::ProviderSpend> {
             providers::cursor::fetch_usage_csv().await
         }
     };
-    let scan_task = tauri::async_runtime::spawn_blocking(|| spend::collect(None));
+    // MiniMax-API usage from other apps moves to the MiniMax card only
+    // while that card is on; switched off, it stays on the app's card.
+    let route_minimax = !card_is_disabled("minimax", &spend_disabled);
+    let scan_task =
+        tauri::async_runtime::spawn_blocking(move || spend::collect(None, route_minimax));
     let (cursor_csv, local) = tokio::join!(csv_task, scan_task);
     let mut result = local.unwrap_or_default();
     if let Some(csv) = cursor_csv {

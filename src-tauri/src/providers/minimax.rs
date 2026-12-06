@@ -1730,7 +1730,7 @@ mod tests {
             events.len(),
             crate::pricing::lookup("MiniMax-M3").is_some()
         );
-        let spends = crate::spend::collect(None);
+        let spends = crate::spend::collect(None, true);
         if let Some(sp) = spends.iter().find(|s| s.id == "minimax") {
             eprintln!(
                 "spend: today=${:.2}/{}tok last30=${:.2}/{}tok unpriced={} models={:?}",
