@@ -1,9 +1,10 @@
 # Roadmap — full Mac parity (and beyond)
 
-**Status (v0.5.7, 2026-11-30): every wave below is shipped, and the
+**Status (v0.5.8, 2026-12-06): every wave below is shipped, and the
 post-launch releases keep going.** Pane has full feature parity with the
-macOS original plus 25 providers (Droid/Factory with local spend
-landed; Antigravity gained local spend), multi-site One/New API key
+macOS original plus 24 providers (Cursor and Grok are now one Grok
+card; Droid/Factory with local spend landed; Antigravity gained local
+spend), several MiniMax plans on one card, multi-site One/New API key
 management,
 widget mode (pinned, draggable, collapsible to a cycling see-through
 glass bar), in-card metric-row reordering, Claude Cloud session credits,

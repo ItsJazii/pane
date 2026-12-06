@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.8 — 2026-12-06
 
 ### Added
-- **Track more than one MiniMax plan.** Save each extra plan's API key
+- **Track more than one MiniMax plan (#356).** Save each extra plan's API key
   in the MiniMax field (Settings → API keys). Every plan shows its own
   bars on the MiniMax card: "5 Hours · Account 2", "Weekly · Account
   2", and so on for each key you add (rename a plan under the field).
@@ -11,7 +11,7 @@
   automatically and keeps the plain "5 Hours" and "Weekly" rows.
 
 ### Changed
-- **Cursor and Grok are one Grok card.** Cursor became the Grok Build
+- **Cursor and Grok are one Grok card (#350).** Cursor became the Grok Build
   desktop app and now shares The X Subscription with Grok, so the two
   cards are merged. The card shows the Grok account's weekly pool and
   the Grok Build desktop app's plan bars together, and adds up spend
@@ -21,13 +21,14 @@
   either old card was. The "Cursor Models" row is now "First-party
   Models", the name Grok Build uses. In the local API the card is
   `grok`; `/v1/usage/cursor` still answers with it.
-- **The Grok pool bar is called "Weekly".** It was the vague "Usage".
+- **The Grok pool bar is called "Weekly" (#350).** It was the vague "Usage".
   Stars and the tray pin on it carry over. A new "Grok Build" bar shows
   how much of that pool coding used, and a "Used by" row behind Show
   more lists the other products ("Grok Chat 3%").
 - On a Grok subscription, the free Grok Build desktop plan's two
   monthly pools stay off the card while they are untouched.
-- **Accounts unified under The X Subscription are read as one pool.**
+- **Accounts unified under The X Subscription are read as one pool
+  (#350).**
   A merged Cursor, X and Grok account shows a single Weekly bar, its
   prepaid Credits and this month's On-demand (additional) usage, with
   no separate model-pool or Grok Bot bars. This follows how upstream
@@ -36,21 +37,22 @@
 - Links on the card go to the new dashboard at grok.com/dashboard.
 
 ### Fixed
-- **Grok's Extra usage cap is in dollars.** It showed the cents xAI
+- **Grok's Extra usage cap is in dollars (#350).** It showed the cents xAI
   reports ("2500 cap"); it now reads "$25 cap".
-- **Grok Build desktop usage loads again.** The renamed app (Cursor
+- **Grok Build desktop usage loads again (#350).** The renamed app (Cursor
   3.32 and later) encrypts its saved sign-in on disk, so Pane showed
   "session expired" and lost the plan bars and that account's spend.
   Pane now opens the sign-in the way the app does, in memory, for your
   Windows user only. When something really is wrong, the message names
   Grok Build and no longer suggests a re-login that would not help.
-- **The popover no longer opens with its bottom under the taskbar.** On a
+- **The popover no longer opens with its bottom under the taskbar
+  (#349).** On a
   PC with two monitors at different display scales (say 100% and 125%),
   opening Pane on one after the other placed it by its old size, so the
   bottom ran off the screen. It is now placed for the size it has on the
   monitor it opens on.
 - **Spend belongs to the app that used it, not the vendor that billed
-  it.** Every model a CLI drives — first-party, BYOK, gateway, router —
+  it (#351, #355).** Every model a CLI drives — first-party, BYOK, gateway, router —
   now counts toward that app's own card: step-* and aihubmix/qwen/Kimi
   rows used inside Claude Code, Codex, OpenCode, Hermes, DeepSeek
   Harness or Kimi Code stay on their source card, priced by the route
@@ -65,19 +67,24 @@
   gateway or app, and OpenCode rows stay on the OpenCode card.
 - The Claude/Codex weekly-capacity estimates now exclude clearly
   foreign models — model names alone can't distinguish same-model
-  BYOK, so these remain estimates, never proof of billing.
+  BYOK, so these remain estimates, never proof of billing (#351).
 - OpenCode message token totals now include the cache read/write
   counters, so cache-only turns count toward daily spend. Extra
   OpenCode data dirs that hold ledgers but no Go login now fold their
   external-provider spend onto the OpenCode card too, without
-  transferring any opencode-go history.
+  transferring any opencode-go history (#351).
 - Cards with no key but real local spend keep their spend rows visible
   instead of hiding behind a "not connected" placeholder (local-source
-  cards only).
+  cards only) (#351).
 - StepFun's Step Plan Credits estimate now only counts log rows on an
   identified plan route (`stepfun-step-plan`/`stepfun-ai-step-plan`) —
   pay-as-you-go `stepfun*` routes and inferred step-* model names are
-  left out rather than guessed.
+  left out rather than guessed (#351).
+
+### Maintenance
+- Removed the retired `cursor` id from the tray-strip list, made some
+  pricing helpers private, and corrected the Hermes pricing note in the
+  provider docs (#352, #353, #354). No changes to how Pane behaves.
 
 ## 0.5.7 — 2026-11-30
 
