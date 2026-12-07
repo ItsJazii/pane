@@ -48,6 +48,12 @@ whose rate-limit tier is missing or unrecognized, so `"max"` alone does not
 prove the 5x tier. Scripts matching Claude's `"max"` plan should also match
 `"ultra"` if they intend to cover both tiers.
 
+All MiniMax plans are published as one card at `/v1/usage/minimax`.
+`plan` describes the main plan (or is `null` if there is none); extra plan
+rows have labels such as `5 Hours · Work` and `Weekly · Work`. The internal
+`minimax@<id>` snapshots are folded into that card before publishing, so
+`/v1/usage/minimax@<id>` returns 404.
+
 ```json
 [{
   "providerId": "claude",

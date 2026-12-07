@@ -444,11 +444,12 @@ the Grok CLI, or only the desktop app, still gets the card.
   plan's alerts. An extra plan is read with only its saved key — never
   the mcode login, its remembered tier, the main key or an environment
   key — against the same key endpoints (`api.minimax.io` /
-  `api.minimaxi.com` `…/token_plan/remains`). The plan chip is the
-  signed-in plan's. Spend rows and the trend are one set for the
-  card: logs do not say which key a request used. A plan whose key
-  fails keeps its last good numbers and the card is marked Outdated,
-  with the plan named in the note; with nothing cached it shows one
+  `api.minimaxi.com` `…/token_plan/remains`). The card keeps the main
+  plan's chip, if any. When only extra plans are available, the card
+  shows their rows without a plan chip. Spend rows and the trend are
+  one set for the card: logs do not say which key a request used. A plan
+  whose key fails keeps its last good numbers and the card is marked
+  Outdated, with the plan named in the note; with nothing cached it shows one
   row instead, "Plan · <name>" — "Key not accepted" or "Can't
   refresh". One key never feeds two sets of rows: a key saved as a plan
   always shows as that plan, under its named rows, and the card's own
@@ -673,12 +674,12 @@ the Grok CLI, or only the desktop app, still gets the card.
   (with a per-model breakdown on hover) sits behind Show more. Billing
   routes land on this card — OpenRouter, AihubMix, a custom
   OpenAI-compatible URL; the route only scopes the price — except
-  MiniMax's own API (a `minimax*` provider, or a base URL at MiniMax's
-  own host), whose rows count on the MiniMax card while it is switched
-  on. Scoped
-  AihubMix pricing covers HY4 Preview, Qwen3.8 Flash, and the dated
-  Qwen3.8-Max-0902 spellings without leaking those gateway rates to other
-  routes.
+  MiniMax's own API, whose rows count on the MiniMax card while it is
+  switched on. The base URL takes precedence: a MiniMax host counts,
+  another host does not, and only without a URL does a `minimax*`
+  provider count. Scoped AihubMix pricing covers HY4 Preview, Qwen3.8
+  Flash, and the dated Qwen3.8-Max-0902 spellings without leaking those
+  gateway rates to other routes.
 
 ## Ollama
 
