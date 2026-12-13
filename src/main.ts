@@ -353,6 +353,7 @@ const PROVIDER_LINKS: Record<string, { label: string; url: string }[]> = {
   codex: [
     { label: "Status", url: "https://status.openai.com/" },
     { label: "Dashboard", url: "https://chatgpt.com/codex/settings/usage" },
+    { label: "API balance", url: "https://platform.openai.com/account/billing/overview" },
   ],
   copilot: [
     { label: "Status", url: "https://www.githubstatus.com/" },
