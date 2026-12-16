@@ -490,8 +490,12 @@ the Grok CLI, or only the desktop app, still gets the card.
   detect sign-in changes, not its token or email. It takes only the
   quota buckets from the report, not a plan name or rows from a possibly
   different IDE account. CLI auto-update is disabled only for this
-  command. Automatic refreshes can reuse a result for up to three
+  command. If Pane's outbound proxy is enabled, this command inherits
+  Pane's HTTP, HTTPS or SOCKS5 proxy setting without changing your shell.
+  Automatic refreshes can reuse a result for up to three
   minutes; manual refresh, a quota reset or a login change bypasses it.
+  Switching accounts clears the old alert history so the new account's
+  first reading cannot trigger a false reset notification.
 - **Older sign-ins and IDE-only setups:** Pane reads the running IDE's
   local language server (loopback), or uses the `gemini:antigravity`
   sign-in in Windows Credential Manager.

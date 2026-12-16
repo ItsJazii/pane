@@ -2144,6 +2144,21 @@ fn hydrate_fetch_time(s: &mut providers::Snapshot, at: i64) {
     }
 }
 
+fn prune_antigravity_login(
+    cache: &mut HashMap<String, CachedSnap>,
+    login: providers::antigravity::Login,
+    previous: Option<&Value>,
+    swapped_mid_refresh: bool,
+) -> bool {
+    if !swapped_mid_refresh && login.matches_cache(previous) {
+        return false;
+    }
+    // Alert baselines live independently of last-good quota snapshots.
+    // A different account's later weekly reset isn't a rollover.
+    alerts::forget_snapshot("antigravity");
+    cache.remove("antigravity").is_some()
+}
+
 /// Called by the UI. Refreshes every enabled provider at the same time and
 /// returns whatever each one found — data, "not signed in", or an error.
 #[tauri::command]
@@ -2657,9 +2672,9 @@ async fn fetch_usage(
             // No pre-upgrade snapshot can be attributed to a unified login.
             // Keep the previous marker while the card is disabled.
             if let Some(login) = agy_now {
-                if agy_swapped || !login.matches_cache(stored.get("antigravity")) {
-                    removed = map.remove("antigravity").is_some();
-                }
+                removed = prune_antigravity_login(
+                    &mut map, login, stored.get("antigravity"), agy_swapped,
+                );
                 to_store.insert("antigravity".into(), json!(login));
             } else if let Some(old) = stored.get("antigravity") {
                 to_store.insert("antigravity".into(), old.clone());
@@ -4363,6 +4378,7 @@ mod tests {
         STALE_GRACE_MS, TEST_PERSIST_LAST_OK_FAIL,
     };
     use crate::alerts;
+    use crate::providers::antigravity::Login;
     use crate::providers::droid;
     use crate::providers::{Metric, Snapshot};
     use serde_json::{json, Value};
@@ -4376,6 +4392,33 @@ mod tests {
             values: vec![value],
             tooltip: id.into(),
         }
+    }
+
+    #[test]
+    fn antigravity_switch_discards_alert_history_even_without_a_cached_card() {
+        let mut cache = HashMap::new();
+        let cfg = json!({"notifyReset": true, "locale": "en"});
+        let week = 7 * 86_400_000_i64;
+        let first = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let observe = |used, reset| {
+            let row = Metric::progress("Weekly", used, None).with_reset(Some(reset), Some(week));
+            let snap = Snapshot::ok("antigravity", "Antigravity", None, vec![row]);
+            alerts::evaluate_with_season(&[snap], &cfg, None)
+        };
+        let a = Login::Unified(100);
+        let b = Login::Unified(200);
+        alerts::forget_snapshot("antigravity");
+        assert!(observe(80.0, first).is_empty());
+        super::prune_antigravity_login(&mut cache, b, Some(&json!(a)), false);
+        assert!(observe(0.0, first + week).is_empty());
+
+        // The next real reset on B must still notify, exactly once.
+        super::prune_antigravity_login(&mut cache, b, Some(&json!(b)), false);
+        assert_eq!(observe(0.0, first + 2 * week).len(), 1);
+        assert!(observe(0.0, first + 2 * week).is_empty());
+        super::prune_antigravity_login(&mut cache, b, Some(&json!(b)), true);
+        assert!(observe(0.0, first + 3 * week).is_empty());
+        alerts::forget_snapshot("antigravity");
     }
 
     #[test]

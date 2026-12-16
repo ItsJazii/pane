@@ -146,12 +146,12 @@ async fn unified_snapshot(stamp: u64, force: bool) -> Snapshot {
     snap
 }
 
-async fn cli_usage(exe: &Path) -> Option<Snapshot> {
-    const MAX_BYTES: u64 = 64 * 1024;
+fn usage_command(exe: &Path, proxy: Option<&str>) -> Option<tokio::process::Command> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // Use the official install location, not PATH or a project directory.
     // The CLI handles unified sign-in. A quota read must not update agy.
-    let mut child = tokio::process::Command::new(exe)
+    let mut command = tokio::process::Command::new(exe);
+    command
         .args(["usage", "--json"])
         .current_dir(exe.parent()?)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -159,9 +159,21 @@ async fn cli_usage(exe: &Path) -> Option<Snapshot> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    if let Some(url) = proxy {
+        // agy uses Go's HTTP transport. Match Pane's loopback exclusions,
+        // overriding inherited bypass rules only for this child process.
+        command
+            .env("HTTP_PROXY", url)
+            .env("HTTPS_PROXY", url)
+            .env("NO_PROXY", "localhost,127.0.0.1,::1");
+    }
+    Some(command)
+}
+
+async fn cli_usage(exe: &Path) -> Option<Snapshot> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let mut child = usage_command(exe, super::proxy_url())?.spawn().ok()?;
     let mut bytes = Vec::new();
     child.stdout.take()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
     if bytes.len() > MAX_BYTES as usize || !child.wait().await.ok()?.success() {
@@ -1712,6 +1724,27 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_command_scopes_proxy_to_child_and_preserves_default_networking() {
+        let exe = Path::new("C:/agy/bin/agy.exe");
+        let plain = usage_command(exe, None).unwrap();
+        assert!(!plain.as_std().get_envs().any(|(key, _)| {
+            key.to_string_lossy().to_ascii_uppercase().ends_with("_PROXY")
+        }));
+        for url in ["http://localhost:3128", "https://proxy.example:443", "socks5://localhost:1080"] {
+            let command = usage_command(exe, Some(url)).unwrap();
+            let child = command.as_std();
+            let env: HashMap<_, _> = child.get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+                .collect();
+            assert_eq!(env["HTTP_PROXY"], url);
+            assert_eq!(env["HTTPS_PROXY"], url);
+            assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1");
+            assert_eq!(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true");
+            assert!(child.get_args().eq(["usage", "--json"]));
+        }
     }
 
     #[test]
