@@ -20,6 +20,17 @@ This is the complete list. Anything not listed here does not happen.
 | `us.i.posthog.com` | Once per day | The two anonymous daily-statistic events described in "Anonymous usage statistics" below — a random ID, version, enabled-provider list, and per-provider success/failure counts. Never usage amounts, spend, keys, or error text. |
 | `127.0.0.1:11434` (your own PC) | Every refresh, if Ollama is enabled | Local-only query of your Ollama server |
 
+For [Antigravity unified sign-ins](providers.md#antigravity), the installed
+Google CLI handles authentication and requests the quotas. Pane runs
+`agy usage --json` with CLI auto-update disabled for that command. If you
+enable a proxy in Pane, the command receives its URL in its own environment.
+Pane reads the quota rows and uses the Windows sign-in entry's modification
+time to detect a change of login.
+
+Clicking **API balance** on the Codex card opens OpenAI Platform billing
+in your default browser. Pane does not send your Codex login in the link
+or read the balance from the page.
+
 Notably absent: session recording, event streams, A/B flags, autocapture
 of any kind — none of it exists in the codebase, and the daily statistic
 above is the entire analytics surface.

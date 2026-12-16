@@ -1,7 +1,8 @@
 # Roadmap — full Mac parity (and beyond)
 
-**Status (v0.5.8, 2026-12-06): every wave below is shipped, and the
-post-launch releases keep going.** Pane has full feature parity with the
+**Status (v0.5.9, 2026-12-16): every wave below is shipped.** Pane now
+reads quotas after Antigravity's unified sign-in and links to OpenAI
+Platform billing from the Codex card. Pane has full feature parity with the
 macOS original plus 24 providers (Cursor and Grok are now one Grok
 card; Droid/Factory with local spend landed; Antigravity gained local
 spend), several MiniMax plans on one card, multi-site One/New API key

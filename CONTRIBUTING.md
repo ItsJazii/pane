@@ -21,7 +21,9 @@ vulnerability reporting).
   English; screenshots for anything visual.
 - Provider PRs must follow the house rules: credentials are read only
   from where the official tool already stores them, and are sent only to
-  that vendor's own API. One/New API and Sub2API are explicit manual-key
+  that vendor's own API. For extra MiniMax plans, users paste plan keys
+  in Settings. Pane keeps them in an owner-only local file and sends
+  them only to MiniMax's quota endpoints. One/New API and Sub2API are manual-key
   exceptions: users supply the key and site address, keys are stored in
   owner-only local files, and requests go only to that configured origin.
   These exceptions do not authorize other credential sources or destinations.
