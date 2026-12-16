@@ -1,12 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.5.9 — 2026-12-16
+
+### Added
+- **OpenAI billing shortcut on the Codex card (#360, #361).** Click
+  **API balance** to open OpenAI Platform billing in your browser.
+  Check which organization is selected there. The credits shown on the
+  card are for Codex, not your prepaid API balance.
 
 ### Fixed
-- **Antigravity after switching Google accounts (#362).** Pane now uses
-  the CLI's quota report for unified sign-ins instead of showing no
-  credentials. A new sign-in invalidates the previous account's cached
-  bars. Older sign-ins and IDE-only setups still work as before.
+- **Antigravity quotas after signing in again (#362, #363).** If
+  `agy usage` showed your limits but Pane reported `no_credentials`,
+  refresh the card. Pane now uses the official CLI for unified sign-ins.
+  Switching accounts clears the previous account's bars and notification
+  history, so a new account's full allowance won't trigger a false reset.
+  The CLI uses Pane's proxy settings and won't auto-update during a quota
+  check. Older sign-ins and IDE-only setups still work as before.
+
+### Maintenance
+- Simplified MiniMax key handling and corrected the documentation for
+  multi-plan cards and local spend (#358). Cleaned up unused Rust
+  dependency features (#359).
 
 ## 0.5.8 — 2026-12-06
 

@@ -219,6 +219,9 @@ whatever the community asks for loudest.
   dollars ⇄ tokens.
 - **Banked reset credits** — Claude and Codex both bank rate-limit
   resets: see each credit's exact expiry and redeem it with one click.
+- **Codex API balance** — click **API balance** on the full Codex card
+  to open OpenAI Platform billing in your browser. The credits shown in
+  Pane are Codex credits, separate from your organization's API balance.
 - **Signed auto-updates** — Pane checks for updates every time you open
   it (and every 4 hours in the background); when a release is out, the
   footer version stamp becomes an Update button — one click downloads,

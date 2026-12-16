@@ -54,6 +54,13 @@ rows have labels such as `5 Hours · Work` and `Weekly · Work`. The internal
 `minimax@<id>` snapshots are folded into that card before publishing, so
 `/v1/usage/minimax@<id>` returns 404.
 
+For `/v1/usage/antigravity`, a unified CLI sign-in can return `"plan": null`
+with valid quota lines. Use `status` and `stale` to check the result, not
+the presence of a plan name. `resetsAt` can be null if the CLI omitted it.
+
+Codex credit lines describe Codex itself. The **API balance** browser
+shortcut does not add a prepaid OpenAI Platform balance to the local API.
+
 ```json
 [{
   "providerId": "claude",

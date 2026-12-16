@@ -123,7 +123,13 @@ while that card is switched on (see [MiniMax](#minimax)).
 - **Calls:** `chatgpt.com/backend-api/wham/usage` (limits, Spark windows,
   credits); `.../wham/rate-limit-reset-credits` (reset credits, and
   `/consume` only when you click Use on a credit); OpenAI token refresh.
-- **Shows:** Session/Weekly, Spark windows, credit balance, redeemable
+- **API balance:** the link on the full Codex card opens
+  [OpenAI Platform billing](https://platform.openai.com/account/billing/overview)
+  in your browser. Check the selected organization there, especially
+  if you use more than one account. Pane does not fetch prepaid or
+  promotional API balances. Zero Codex credits does not mean you have
+  zero API credits.
+- **Shows:** Session/Weekly, Spark windows, Codex extra credits, redeemable
   reset credits; local spend from `~\.codex\sessions\` logs — sessions
   Codex runs inside [Orca](https://github.com/stablyai/orca) count too,
   folding into the card their login matches. Sessions from other machines
@@ -508,9 +514,13 @@ the Grok CLI, or only the desktop app, still gets the card.
   Claude/GPT windows daily lacked — prod's Gemini group is a different
   pool, so Gemini rows come from daily or not at all.
   Answers merge per bucket, first host wins.
-- **Shows:** Gemini + Claude pool windows, plan when available. `Argon Weekly` also
-  appears while the Antigravity IDE's language server runs — the Cloud
-  Code hosts don't serve that bucket.
+- **Reading the bars:** `Session` and `Weekly` are the Gemini five-hour
+  and weekly windows. `Claude` and `Claude Weekly` are the five-hour
+  and weekly windows shared by Claude and GPT. The IDE's language server
+  can also report `Argon Weekly`. A missing plan name is normal on unified login.
+- **After signing in again:** run `agy usage` and click **Refresh** in
+  Pane. Compare the CLI's remaining percentages with the card in
+  **left** mode. An unused five-hour window can say **Not started**.
 - **Spend:** reads per-generation token counts from the conversation
   databases under `~/.gemini/antigravity*/conversations/*.db` — strictly
   read-only (the .pb transcripts carry no token data). Dollars are a
