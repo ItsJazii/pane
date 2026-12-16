@@ -366,6 +366,7 @@ const en: Dict = {
 
   "link.Status": "Status",
   "link.Dashboard": "Dashboard",
+  "link.API balance": "API balance",
   "link.Usage": "Usage",
   "link.Credits": "Credits",
   "link.Platform": "Platform",
@@ -802,6 +803,7 @@ const zh: Dict = {
 
   "link.Status": "状态",
   "link.Dashboard": "控制台",
+  "link.API balance": "API 余额",
   "link.Usage": "用量",
   "link.Credits": "额度",
   "link.Platform": "平台",
@@ -1185,6 +1187,7 @@ const ru: Dict = {
 
   "link.Status": "Статус",
   "link.Dashboard": "Панель",
+  "link.API balance": "Баланс API",
   "link.Usage": "Использование",
   "link.Credits": "Кредиты",
   "link.Platform": "Платформа",
