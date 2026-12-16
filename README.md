@@ -171,7 +171,7 @@ error text) — see [Privacy](#privacy--security) for the full contract.
 | MiniMax | MiniMax Code sign-in or API key (Settings, env var, or CLI config) + token-plan API; extra plans by API key, each with its own bars on the card |
 | OpenRouter | API key (Settings) or key stored by OpenCode |
 | Z.ai | API key (Settings), CLI key file, or env var |
-| Antigravity | Local language server, or Google Cloud Code API via Credential Manager; local conversation databases for spend |
+| Antigravity | `agy usage --json` for unified sign-ins; otherwise local language server or Google Cloud Code API via Credential Manager; local conversation databases for spend |
 | DeepSeek | API key (Settings) → balance |
 | StepFun | API key (Settings, or Step Code's saved `platform_*` key as fallback) → balance + vouchers with credits-used meter, usage trend; Step Code sessions and `step`/`stepfun*` pi spend count here — `step-*` models in other apps stay on those apps' cards |
 | Kimi API | Platform API key (Settings) → wallet balance and credits-used meter (global + CN endpoints) |

@@ -106,7 +106,7 @@ Pane 是一款轻量的 Tauri v2 应用：Rust 核心负责数据处理，原生
 | MiniMax | MiniMax Code 登录或 API Key（设置、环境变量或 CLI 配置）+ Token 套餐 API；可用 API 密钥添加更多套餐，每个套餐在卡片上有自己的进度条 |
 | OpenRouter | API Key（设置）或 OpenCode 保存的 Key |
 | Z.ai | API Key（设置）、CLI Key 文件或环境变量 |
-| Antigravity | 本地语言服务器，或通过凭据管理器访问 Google Cloud Code API；本地对话数据库用于统计花费 |
+| Antigravity | 统一登录时使用 `agy usage --json`；其他情况使用本地语言服务器或通过凭据管理器访问 Google Cloud Code API；本地对话数据库用于统计花费 |
 | DeepSeek | API Key（设置）→ 余额 |
 | StepFun | API Key（设置，未配置时回退到 Step Code 保存的 `platform_*` Key）→ 余额、抵用券和已用额度，用量趋势；Step Code 会话与 pi 中 `step`/`stepfun*` 的花费计入此卡——其他应用中的 `step-*` 模型仍计入各应用自己的卡片 |
 | Kimi API | 平台 API Key（设置）→ 钱包余额和已用额度（支持国际站与中国站接口） |

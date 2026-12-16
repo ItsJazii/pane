@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Antigravity after switching Google accounts (#362).** Pane now uses
+  the CLI's quota report for unified sign-ins instead of showing no
+  credentials. A new sign-in invalidates the previous account's cached
+  bars. Older sign-ins and IDE-only setups still work as before.
+
 ## 0.5.8 — 2026-12-06
 
 ### Added

@@ -400,8 +400,10 @@ pub fn config_dir() -> PathBuf {
     .clone()
 }
 
-/// Reads a generic credential's blob from Windows Credential Manager.
-pub fn read_windows_credential(target: &str) -> Option<Vec<u8>> {
+fn with_windows_credential<T>(
+    target: &str,
+    read: impl FnOnce(&windows::Win32::Security::Credentials::CREDENTIALW) -> T,
+) -> Option<T> {
     use windows::core::PCWSTR;
     use windows::Win32::Security::Credentials::{
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
@@ -412,13 +414,31 @@ pub fn read_windows_credential(target: &str) -> Option<Vec<u8>> {
         if CredReadW(PCWSTR(wide.as_ptr()), CRED_TYPE_GENERIC, None, &mut pcred).is_err() {
             return None;
         }
-        let cred = &*pcred;
-        let blob =
-            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
-                .to_vec();
+        let value = read(&*pcred);
         CredFree(pcred as *mut std::ffi::c_void);
-        Some(blob)
+        Some(value)
     }
+}
+
+/// Check for a sign-in change without copying or decoding the credential.
+fn windows_credential_stamp(target: &str) -> Option<u64> {
+    with_windows_credential(target, |cred| {
+        (u64::from(cred.LastWritten.dwHighDateTime) << 32) | u64::from(cred.LastWritten.dwLowDateTime)
+    })
+}
+
+/// Reads a generic credential's blob from Windows Credential Manager.
+pub fn read_windows_credential(target: &str) -> Option<Vec<u8>> {
+    with_windows_credential(target, |cred| {
+        if cred.CredentialBlobSize == 0 {
+            return Vec::new();
+        }
+        // The buffer is owned by the credential and valid until CredFree.
+        unsafe {
+            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+                .to_vec()
+        }
+    })
 }
 
 /// Credential blob → text: UTF-8 or UTF-16 LE, unwrapping go-keyring's

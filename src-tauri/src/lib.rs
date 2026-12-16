@@ -2150,6 +2150,7 @@ fn hydrate_fetch_time(s: &mut providers::Snapshot, at: i64) {
 async fn fetch_usage(
     app: tauri::AppHandle,
     disabled: Option<Vec<String>>,
+    force: Option<bool>,
 ) -> Vec<providers::Snapshot> {
     let cfg = config_with_defaults(load_config());
     let disabled = disabled.unwrap_or_else(|| {
@@ -2171,6 +2172,8 @@ async fn fetch_usage(
     // Same guard for Droid's CLI login: a keyring re-login while the
     // request is in flight must not cache the old account's numbers.
     let droid_identity_at_start = providers::droid::default_identity();
+    let agy_login = (!card_is_disabled("antigravity", &disabled))
+        .then(providers::antigravity::Login::current);
 
     // Same guard for the capacity families: a default Claude/Codex
     // sign-in swap while the requests are in flight must not write
@@ -2284,7 +2287,7 @@ async fn fetch_usage(
             Box::pin(guarded(
                 "antigravity".into(),
                 "Antigravity".into(),
-                providers::antigravity::snapshot(),
+                providers::antigravity::snapshot(agy_login.unwrap_or_default(), force.unwrap_or(false)),
             )),
         ),
         (
@@ -2591,6 +2594,17 @@ async fn fetch_usage(
         }
     }
 
+    let agy_now = agy_login.map(|_| providers::antigravity::Login::current());
+    let agy_swapped = agy_now != agy_login;
+    if agy_swapped {
+        if let Some(s) = all.iter_mut().find(|s| s.id == "antigravity") {
+            *s = providers::Snapshot::error(
+                "antigravity", "Antigravity", "Antigravity login changed during refresh.".into(),
+            );
+        }
+        fail_state().lock().unwrap().remove("antigravity");
+    }
+
     for s in &all {
         let log_family = family_of(&s.id);
         let log_id = if is_managed_key_card(&s.id) {
@@ -2640,6 +2654,16 @@ async fn fetch_usage(
             let mut map = cache.lock().unwrap();
             let mut removed = false;
             let mut to_store = serde_json::Map::new();
+            // No pre-upgrade snapshot can be attributed to a unified login.
+            // Keep the previous marker while the card is disabled.
+            if let Some(login) = agy_now {
+                if agy_swapped || !login.matches_cache(stored.get("antigravity")) {
+                    removed = map.remove("antigravity").is_some();
+                }
+                to_store.insert("antigravity".into(), json!(login));
+            } else if let Some(old) = stored.get("antigravity") {
+                to_store.insert("antigravity".into(), old.clone());
+            }
             for fam in ["claude", "codex", "droid", "opencode", "stepfun"] {
                 let cur = current.get(fam).cloned().unwrap_or(Value::Null);
                 let old = stored.get(fam).cloned().unwrap_or(Value::Null);
@@ -3078,6 +3102,8 @@ fn cached_usage() -> Vec<providers::Snapshot> {
         .filter(|(id, c)| {
             (family_of(id) == "sub2api" || now_ms - c.at <= MAX_STALE_MS)
                 && !card_is_disabled(id, &disabled)
+                && (id != "antigravity"
+                    || providers::antigravity::Login::current().matches_cache(stored.get(id)))
                 && cached_onenewapi_id_is_configured(id, &configured_onenewapi)
                 && (family_of(id) != "sub2api" || configured_sub2api.contains(id))
                 && cached_minimax_id_is_configured(id, &configured_minimax)
