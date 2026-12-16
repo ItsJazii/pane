@@ -2144,19 +2144,22 @@ fn hydrate_fetch_time(s: &mut providers::Snapshot, at: i64) {
     }
 }
 
-fn prune_antigravity_login(
-    cache: &mut HashMap<String, CachedSnap>,
-    login: providers::antigravity::Login,
-    previous: Option<&Value>,
-    swapped_mid_refresh: bool,
-) -> bool {
-    if !swapped_mid_refresh && login.matches_cache(previous) {
-        return false;
+fn evaluate_usage_alerts(
+    snapshots: &[providers::Snapshot],
+    cfg: &Value,
+    agy_login: Option<providers::antigravity::Login>,
+    agy_swapped: bool,
+) -> Vec<alerts::Alert> {
+    // Alert history is in memory. Comparing against cache_identities.json
+    // instead would miss A -> B -> A if writing B's stamp failed.
+    static ALERT_LOGIN: Mutex<Option<providers::antigravity::Login>> = Mutex::new(None);
+    if let Some(login) = agy_login {
+        let previous = ALERT_LOGIN.lock().unwrap_or_else(|e| e.into_inner()).replace(login);
+        if agy_swapped || previous != Some(login) {
+            alerts::forget_snapshot("antigravity");
+        }
     }
-    // Alert baselines live independently of last-good quota snapshots.
-    // A different account's later weekly reset isn't a rollover.
-    alerts::forget_snapshot("antigravity");
-    cache.remove("antigravity").is_some()
+    alerts::evaluate(snapshots, cfg)
 }
 
 /// Called by the UI. Refreshes every enabled provider at the same time and
@@ -2672,9 +2675,9 @@ async fn fetch_usage(
             // No pre-upgrade snapshot can be attributed to a unified login.
             // Keep the previous marker while the card is disabled.
             if let Some(login) = agy_now {
-                removed = prune_antigravity_login(
-                    &mut map, login, stored.get("antigravity"), agy_swapped,
-                );
+                if agy_swapped || !login.matches_cache(stored.get("antigravity")) {
+                    removed = map.remove("antigravity").is_some();
+                }
                 to_store.insert("antigravity".into(), json!(login));
             } else if let Some(old) = stored.get("antigravity") {
                 to_store.insert("antigravity".into(), old.clone());
@@ -3026,7 +3029,7 @@ async fn fetch_usage(
                     .collect(),
             )
         };
-    for alert in alerts::evaluate(&alert_snapshots, &cfg) {
+    for alert in evaluate_usage_alerts(&alert_snapshots, &cfg, agy_now, agy_swapped) {
         use tauri_plugin_notification::NotificationExt;
         let _ = app
             .notification()
@@ -4396,28 +4399,28 @@ mod tests {
 
     #[test]
     fn antigravity_switch_discards_alert_history_even_without_a_cached_card() {
-        let mut cache = HashMap::new();
         let cfg = json!({"notifyReset": true, "locale": "en"});
         let week = 7 * 86_400_000_i64;
         let first = chrono::Utc::now().timestamp_millis() + 3_600_000;
-        let observe = |used, reset| {
+        let observe = |login, used, reset| {
             let row = Metric::progress("Weekly", used, None).with_reset(Some(reset), Some(week));
             let snap = Snapshot::ok("antigravity", "Antigravity", None, vec![row]);
-            alerts::evaluate_with_season(&[snap], &cfg, None)
+            super::evaluate_usage_alerts(&[snap], &cfg, Some(login), false)
         };
         let a = Login::Unified(100);
         let b = Login::Unified(200);
         alerts::forget_snapshot("antigravity");
-        assert!(observe(80.0, first).is_empty());
-        super::prune_antigravity_login(&mut cache, b, Some(&json!(a)), false);
-        assert!(observe(0.0, first + week).is_empty());
+        assert!(observe(a, 80.0, first).is_empty());
+        assert!(observe(b, 0.0, first + week).is_empty());
+        // Switching back is also a new baseline, even with no disk writes.
+        assert!(observe(a, 0.0, first + 2 * week).is_empty());
 
-        // The next real reset on B must still notify, exactly once.
-        super::prune_antigravity_login(&mut cache, b, Some(&json!(b)), false);
-        assert_eq!(observe(0.0, first + 2 * week).len(), 1);
-        assert!(observe(0.0, first + 2 * week).is_empty());
-        super::prune_antigravity_login(&mut cache, b, Some(&json!(b)), true);
-        assert!(observe(0.0, first + 3 * week).is_empty());
+        // A real rollover on the same login still notifies exactly once.
+        assert_eq!(observe(a, 0.0, first + 3 * week).len(), 1);
+        assert!(observe(a, 0.0, first + 3 * week).is_empty());
+        // A discarded in-flight reading must also reset the baseline.
+        super::evaluate_usage_alerts(&[], &cfg, Some(a), true);
+        assert!(observe(a, 0.0, first + 4 * week).is_empty());
         alerts::forget_snapshot("antigravity");
     }
 
