@@ -32,7 +32,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 reqwest_updater = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 tiny_http = "0.12"
 arboard = "3"
-tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time"] }
 chrono = "0.4"
 base64 = "0.22"
 dirs = "6"

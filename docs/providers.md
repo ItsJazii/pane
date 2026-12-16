@@ -483,9 +483,23 @@ the Grok CLI, or only the desktop app, still gets the card.
 
 ## Antigravity
 
-- **Reads:** the running IDE's local language server (loopback), or the
-  `gemini:antigravity` token in Windows Credential Manager.
-- **Calls:** the local language-server RPC when the IDE runs (an answer
+- **Unified CLI sign-in:** when Windows Credential Manager has the
+  `gemini:antigravity-unified` entry, Pane runs the standard Windows
+  installation (`%LOCALAPPDATA%\agy\bin\agy.exe usage --json`). The CLI
+  handles authentication. Pane uses the entry's modification time to
+  detect sign-in changes, not its token or email. It takes only the
+  quota buckets from the report, not a plan name or rows from a possibly
+  different IDE account. CLI auto-update is disabled only for this
+  command. If Pane's outbound proxy is enabled, this command inherits
+  Pane's HTTP, HTTPS or SOCKS5 proxy setting without changing your shell.
+  Automatic refreshes can reuse a result for up to three
+  minutes; manual refresh, a quota reset or a login change bypasses it.
+  Switching accounts clears the old alert history so the new account's
+  first reading cannot trigger a false reset notification.
+- **Older sign-ins and IDE-only setups:** Pane reads the running IDE's
+  local language server (loopback), or uses the `gemini:antigravity`
+  sign-in in Windows Credential Manager.
+- **Legacy calls:** the local language-server RPC when the IDE runs (an answer
   missing any of the four windows is topped up from Cloud Code);
   otherwise Google's Cloud Code quota API with Google's own token
   refresh — `daily-cloudcode-pa.googleapis.com` first (the host agy's
@@ -494,7 +508,7 @@ the Grok CLI, or only the desktop app, still gets the card.
   Claude/GPT windows daily lacked — prod's Gemini group is a different
   pool, so Gemini rows come from daily or not at all.
   Answers merge per bucket, first host wins.
-- **Shows:** Gemini + Claude pool windows, plan. `Argon Weekly` also
+- **Shows:** Gemini + Claude pool windows, plan when available. `Argon Weekly` also
   appears while the Antigravity IDE's language server runs — the Cloud
   Code hosts don't serve that bucket.
 - **Spend:** reads per-generation token counts from the conversation

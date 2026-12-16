@@ -1,4 +1,5 @@
-//! Antigravity (Google's AI IDE). Mirrors the Mac app's three-step strategy:
+//! Antigravity. Unified sign-ins use the CLI's own quota report, never
+//! mixing a different IDE or legacy account into the result. Otherwise:
 //! 1. Talk to the IDE's local language server (found by scanning processes
 //!    for `language_server*` / `agy` started with Antigravity flags). When
 //!    the answer is missing any of the four quota windows it is topped up
@@ -12,9 +13,11 @@
 //!    per bucketId.
 //! 3. Report honestly when neither works.
 
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 
 use super::{Metric, Snapshot};
 
@@ -37,19 +40,54 @@ const GOOGLE_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const GOOGLE_CLIENT_SECRET: &str = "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";
 
-pub async fn snapshot() -> Snapshot {
+const LEGACY_LOGIN: &str = "gemini:antigravity";
+const UNIFIED_LOGIN: &str = "gemini:antigravity-unified";
+
+/// LastWritten changes on re-login, including switches within the same
+/// sign-in flow. The stamp contains no email or credential material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum Login {
+    #[default]
+    IdeOnly,
+    Legacy(u64),
+    Unified(u64),
+}
+
+impl Login {
+    pub fn current() -> Self {
+        Self::detect(super::windows_credential_stamp)
+    }
+
+    fn detect(stamp: impl Fn(&str) -> Option<u64>) -> Self {
+        stamp(UNIFIED_LOGIN)
+            .map(Self::Unified)
+            .or_else(|| stamp(LEGACY_LOGIN).map(Self::Legacy))
+            .unwrap_or_default()
+    }
+
+    pub fn matches_cache(self, stamp: Option<&Value>) -> bool {
+        stamp == Some(&json!(self))
+    }
+}
+
+pub async fn snapshot(login: Login, force: bool) -> Snapshot {
+    let legacy_stamp = match login {
+        Login::Unified(stamp) => return unified_snapshot(stamp, force).await,
+        Login::Legacy(stamp) => Some(stamp),
+        Login::IdeOnly => None,
+    };
     // Process discovery + netstat are blocking child-process calls.
     let servers = tauri::async_runtime::spawn_blocking(discover_language_servers)
         .await
         .unwrap_or_default();
 
     for server in &servers {
-        if let Some(snap) = try_language_server(server).await {
+        if let Some(snap) = try_language_server(server, legacy_stamp).await {
             return snap;
         }
     }
 
-    match try_cloud().await {
+    match try_cloud(legacy_stamp).await {
         CloudResult::Ok(snap) => snap,
         CloudResult::AuthExpired => Snapshot::error(
             ID,
@@ -69,6 +107,90 @@ pub async fn snapshot() -> Snapshot {
             }
         }
     }
+}
+
+// agy startup can take several seconds. Reuse only a recent successful
+// reading for this exact login, and never carry it across a quota reset.
+fn reusable_cli_snapshot(s: &Snapshot, now: i64) -> bool {
+    s.fetched_at.is_some_and(|at| {
+        (0..180_000).contains(&(now - at))
+            && !s.metrics.iter().filter_map(|m| m.resets_at).any(|t| at < t && t <= now)
+    })
+}
+
+async fn unified_snapshot(stamp: u64, force: bool) -> Snapshot {
+    static LAST: tokio::sync::Mutex<Option<(u64, Snapshot)>> = tokio::sync::Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((prev, snap)) = last.as_ref() {
+        if !force && *prev == stamp && reusable_cli_snapshot(snap, now_ms()) {
+            return snap.clone();
+        }
+    }
+    *last = None;
+    let Some(exe) = dirs::data_local_dir()
+        .map(|p| p.join("agy/bin/agy.exe"))
+        .filter(|p| p.is_file())
+    else {
+        return Snapshot::error(
+            ID, NAME, "Antigravity CLI not found in its standard install folder.".into(),
+        );
+    };
+    let Ok(Some(mut snap)) = tokio::time::timeout(Duration::from_secs(15), cli_usage(&exe)).await
+    else {
+        return Snapshot::error(
+            ID, NAME, "Antigravity usage is temporarily unavailable. Try again shortly.".into(),
+        );
+    };
+    snap.fetched_at = Some(now_ms());
+    *last = Some((stamp, snap.clone()));
+    snap
+}
+
+fn usage_command(exe: &Path, proxy: Option<&str>) -> Option<tokio::process::Command> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Use the official install location, not PATH or a project directory.
+    // The CLI handles unified sign-in. A quota read must not update agy.
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .args(["usage", "--json"])
+        .current_dir(exe.parent()?)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(url) = proxy {
+        // agy uses Go's HTTP transport. Match Pane's loopback exclusions,
+        // overriding inherited bypass rules only for this child process.
+        command
+            .env("HTTP_PROXY", url)
+            .env("HTTPS_PROXY", url)
+            .env("NO_PROXY", "localhost,127.0.0.1,::1");
+    }
+    Some(command)
+}
+
+async fn cli_usage(exe: &Path) -> Option<Snapshot> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let mut child = usage_command(exe, super::proxy_url())?.spawn().ok()?;
+    let mut bytes = Vec::new();
+    child.stdout.take()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() > MAX_BYTES as usize || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    parse_cli_usage(&serde_json::from_slice(&bytes).ok()?)
+}
+
+fn parse_cli_usage(doc: &Value) -> Option<Snapshot> {
+    if doc.get("status")? != "SUCCESS" || doc.pointer("/command/name")? != "usage" {
+        return None;
+    }
+    let data = doc.pointer("/command/data")?;
+    let metrics = parse_buckets(std::slice::from_ref(data), "id", "remaining_fraction", "reset_time");
+    // CLI output currently has no plan tier. Don't infer one from prose
+    // or borrow a plan from the last IDE sign-in.
+    (!metrics.is_empty()).then(|| Snapshot::ok(ID, NAME, None, metrics))
 }
 
 fn installed() -> bool {
@@ -234,7 +356,7 @@ async fn ls_call(scheme: &str, port: u16, csrf: &str, method: &str) -> Option<Va
     resp.json::<Value>().await.ok()
 }
 
-async fn try_language_server(server: &LanguageServer) -> Option<Snapshot> {
+async fn try_language_server(server: &LanguageServer, legacy_stamp: Option<u64>) -> Option<Snapshot> {
     let mut attempts: Vec<(String, u16)> = Vec::new();
     for scheme in ["https", "http"] {
         for port in &server.ports {
@@ -262,7 +384,7 @@ async fn try_language_server(server: &LanguageServer) -> Option<Snapshot> {
                 // The LS can answer with a subset of the windows too —
                 // fill the missing rows from Cloud Code when the OAuth
                 // token works.
-                if let CloudResult::Ok(cloud) = try_cloud().await {
+                if let CloudResult::Ok(cloud) = try_cloud(legacy_stamp).await {
                     return Some(Snapshot::ok(
                         ID,
                         NAME,
@@ -305,7 +427,7 @@ struct StoredToken {
 /// Antigravity stores its Google OAuth token via go-keyring:
 /// `go-keyring-base64:<base64 of {"token":{access_token,refresh_token,expiry}}>`.
 fn load_stored_token() -> Option<StoredToken> {
-    let json_text = super::credential_string("gemini:antigravity")?;
+    let json_text = super::credential_string(LEGACY_LOGIN)?;
     let doc: Value = serde_json::from_str(json_text.trim()).ok()?;
     let token = doc.get("token").unwrap_or(&doc);
     let access = token.get("access_token").and_then(Value::as_str)?.to_string();
@@ -322,20 +444,23 @@ fn cached_token_path() -> std::path::PathBuf {
     super::config_dir().join("antigravity-token.json")
 }
 
-fn load_cached_refresh() -> Option<(String, i64)> {
+fn load_cached_refresh(stamp: u64) -> Option<(String, i64)> {
     let doc: Value =
         serde_json::from_str(&std::fs::read_to_string(cached_token_path()).ok()?).ok()?;
+    if doc.get("loginStamp")?.as_u64()? != stamp {
+        return None;
+    }
     Some((
         doc.get("accessToken")?.as_str()?.to_string(),
         doc.get("expiresAtMs")?.as_i64()?,
     ))
 }
 
-fn save_cached_refresh(access_token: &str, expires_at_ms: i64) {
+fn save_cached_refresh(access_token: &str, expires_at_ms: i64, stamp: u64) {
     let _ = std::fs::create_dir_all(super::config_dir());
     let _ = std::fs::write(
         cached_token_path(),
-        json!({ "accessToken": access_token, "expiresAtMs": expires_at_ms }).to_string(),
+        json!({ "accessToken": access_token, "expiresAtMs": expires_at_ms, "loginStamp": stamp }).to_string(),
     );
 }
 
@@ -497,14 +622,17 @@ async fn cloud_snapshot(access_token: &str) -> Result<Option<Snapshot>, bool> {
     Ok(None)
 }
 
-async fn try_cloud() -> CloudResult {
+async fn try_cloud(legacy_stamp: Option<u64>) -> CloudResult {
+    let Some(stamp) = legacy_stamp else {
+        return CloudResult::NoCredentials;
+    };
     let Some(stored) = load_stored_token() else {
         return CloudResult::NoCredentials;
     };
 
     // Freshest first: a still-valid cached refresh, then the stored token.
     let mut candidates: Vec<String> = Vec::new();
-    if let Some((access, expires)) = load_cached_refresh() {
+    if let Some((access, expires)) = load_cached_refresh(stamp) {
         if expires - now_ms() > 60_000 {
             candidates.push(access);
         }
@@ -530,7 +658,7 @@ async fn try_cloud() -> CloudResult {
         };
         match refresh_google_token(&refresh_token).await {
             Refresh::Refreshed(access, expires_at) => {
-                save_cached_refresh(&access, expires_at);
+                save_cached_refresh(&access, expires_at, stamp);
                 match cloud_snapshot(&access).await {
                     Ok(Some(snap)) => CloudResult::Ok(snap),
                     Ok(None) => CloudResult::Unavailable,
@@ -576,20 +704,23 @@ fn parse_iso_ms(v: Option<&Value>) -> Option<i64> {
 /// Hosts now disagree on which groups they serve, so each doc contributes
 /// only the bucketIds the earlier docs didn't have (first doc wins).
 fn parse_quota_buckets_all(docs: &[Value]) -> Vec<Metric> {
+    parse_buckets(docs, "bucketId", "remainingFraction", "resetTime")
+}
+
+fn parse_buckets(docs: &[Value], id_key: &str, remaining_key: &str, reset_key: &str) -> Vec<Metric> {
     let mut rows: Vec<(usize, Metric)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for doc in docs {
-        let groups = doc.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(groups) = doc.get("groups").and_then(Value::as_array) else { continue };
         for group in groups {
-            let buckets =
-                group.get("buckets").and_then(Value::as_array).cloned().unwrap_or_default();
+            let Some(buckets) = group.get("buckets").and_then(Value::as_array) else { continue };
             for bucket in buckets {
-                let Some(id) = bucket.get("bucketId").and_then(Value::as_str) else { continue };
+                let Some(id) = bucket.get(id_key).and_then(Value::as_str) else { continue };
                 if seen.iter().any(|s| s == id) {
                     continue;
                 }
                 let Some((label, period_ms, order)) = bucket_label(id) else { continue };
-                let Some(remaining) = bucket.get("remainingFraction").and_then(Value::as_f64)
+                let Some(remaining) = bucket.get(remaining_key).and_then(Value::as_f64)
                 else {
                     continue;
                 };
@@ -598,7 +729,7 @@ fn parse_quota_buckets_all(docs: &[Value]) -> Vec<Metric> {
                 }
                 seen.push(id.to_string());
                 let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
-                let resets_at = parse_iso_ms(bucket.get("resetTime"));
+                let resets_at = parse_iso_ms(bucket.get(reset_key));
                 rows.push((
                     order,
                     Metric::progress(label, used, None).with_reset(resets_at, Some(period_ms)),
@@ -1595,6 +1726,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn usage_command_scopes_proxy_to_child_and_preserves_default_networking() {
+        let exe = Path::new("C:/agy/bin/agy.exe");
+        let plain = usage_command(exe, None).unwrap();
+        assert!(!plain.as_std().get_envs().any(|(key, _)| {
+            key.to_string_lossy().to_ascii_uppercase().ends_with("_PROXY")
+        }));
+        for url in ["http://localhost:3128", "https://proxy.example:443", "socks5://localhost:1080"] {
+            let command = usage_command(exe, Some(url)).unwrap();
+            let child = command.as_std();
+            let env: HashMap<_, _> = child.get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+                .collect();
+            assert_eq!(env["HTTP_PROXY"], url);
+            assert_eq!(env["HTTPS_PROXY"], url);
+            assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1");
+            assert_eq!(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true");
+            assert!(child.get_args().eq(["usage", "--json"]));
+        }
+    }
+
+    #[test]
+    fn unified_login_wins_even_if_an_old_login_remains() {
+        let login = Login::detect(|name| match name {
+            "gemini:antigravity-unified" => Some(101),
+            "gemini:antigravity" => Some(202),
+            _ => panic!("unexpected sign-in source"),
+        });
+        assert_eq!(login, Login::Unified(101));
+        assert_eq!(
+            Login::detect(|name| (name == "gemini:antigravity").then_some(202)),
+            Login::Legacy(202)
+        );
+        assert_eq!(Login::detect(|_| None), Login::IdeOnly);
+    }
+
+    #[test]
+    fn quota_cache_does_not_follow_account_switches_or_sign_out() {
+        let old = json!(Login::Unified(100));
+        assert!(Login::Unified(100).matches_cache(Some(&old)));
+        assert!(!Login::Unified(101).matches_cache(Some(&old)));
+        assert!(!Login::Legacy(100).matches_cache(Some(&old)));
+        assert!(!Login::IdeOnly.matches_cache(Some(&old)));
+        assert!(!Login::Unified(100).matches_cache(None));
+    }
+
+    #[test]
+    fn cli_report_maps_all_windows_and_ignores_unrelated_output() {
+        let report = json!({
+            "status": "SUCCESS",
+            "response": "not a source of plan or quota information",
+            "command": {"name": "usage", "data": {"groups": [
+                {"buckets": [
+                    {"id": "gemini-weekly", "remaining_fraction": 0.75},
+                    {"id": "gemini-5h", "remaining_fraction": 0.5, "reset_time": "2026-01-01T00:00:00Z"}
+                ]},
+                {"buckets": [
+                    {"id": "3p-weekly", "remaining_fraction": 1, "reset_time": ""},
+                    {"id": "3p-5h", "remaining_fraction": 0},
+                    {"id": "other", "remaining_fraction": 0.4}
+                ]}
+            ]}}
+        });
+        let mut snap = parse_cli_usage(&report).unwrap();
+        assert!(snap.plan.is_none());
+        let rows: Vec<_> = snap.metrics.iter()
+            .map(|m| (m.label.as_str(), m.used_percent.unwrap())).collect();
+        assert_eq!(rows, [
+            ("Session", 50.0), ("Weekly", 25.0), ("Claude", 100.0), ("Claude Weekly", 0.0),
+        ]);
+        let reset = 1_767_225_600_000;
+        assert_eq!(snap.metrics[0].resets_at, Some(reset));
+        assert_eq!(snap.metrics[3].resets_at, None);
+        snap.fetched_at = Some(reset - 60_000);
+        assert!(reusable_cli_snapshot(&snap, reset - 1));
+        assert!(!reusable_cli_snapshot(&snap, reset));
+        snap.fetched_at = Some(reset);
+        assert!(!reusable_cli_snapshot(&snap, reset + 180_000));
+    }
+
+    #[test]
+    fn cli_errors_and_missing_usage_are_not_successful_empty_cards() {
+        let mut doc = json!({
+            "status": "ERROR",
+            "command": {"name": "usage", "data": {"groups": [
+                {"buckets": [{"id":"gemini-5h", "remaining_fraction": 1}]}
+            ]}}
+        });
+        assert!(parse_cli_usage(&doc).is_none());
+        doc["status"] = json!("SUCCESS");
+        doc["command"]["name"] = json!("other");
+        assert!(parse_cli_usage(&doc).is_none());
+        doc["command"]["name"] = json!("usage");
+        doc["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = Value::Null;
+        assert!(parse_cli_usage(&doc).is_none());
+    }
+
     fn quota_doc(buckets: &[(&str, f64)]) -> Value {
         json!({"groups": [{"buckets": buckets
             .iter()
@@ -1787,13 +2015,27 @@ mod tests {
         }
     }
 
+    /// Exercise the CLI integration without changing the user's sign-in.
+    #[test]
+    #[ignore = "requires an installed, signed-in agy CLI"]
+    fn live_cli_usage() {
+        tauri::async_runtime::block_on(async {
+            let snap = snapshot(Login::Unified(1), true).await;
+            assert_eq!(snap.status, "ok", "{:?}", snap.error);
+            assert!(!snap.metrics.is_empty());
+            eprintln!("agy usage: {} quota rows", snap.metrics.len());
+            let cached = snapshot(Login::Unified(1), false).await;
+            assert_eq!(cached.fetched_at, snap.fetched_at);
+        });
+    }
+
     /// Live probe against this machine's real credentials — run manually via
     /// `cargo test --lib antigravity -- --ignored --nocapture`. Prints field
     /// names and numbers only, never token values.
     #[test]
     #[ignore]
     fn live_probe() {
-        let snap = tauri::async_runtime::block_on(super::snapshot());
+        let snap = tauri::async_runtime::block_on(super::snapshot(Login::current(), true));
         eprintln!(
             "antigravity: status={} plan={:?} error={:?} metrics={}",
             snap.status,

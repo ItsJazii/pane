@@ -4242,7 +4242,7 @@ async function refresh(force = false, usageOnly = false): Promise<void> {
   try {
     await unparkRecentlyKeyed();
     const contexts = sub2ApiSnapshotContexts.capture();
-    let snapshots = await invoke<Snapshot[]>("fetch_usage", { disabled: [...config.disabled] });
+    let snapshots = await invoke<Snapshot[]>("fetch_usage", { disabled: [...config.disabled], force });
     // First launch ever (no layout yet): start with just Claude and Codex —
     // their cards are the new-user onboarding. Every other provider waits
     // in Customize regardless of what credentials the PC has.
