@@ -2688,6 +2688,19 @@ body.no-glass #widget-bar {
   background: var(--accent);
 }
 
+#site-links {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+#site-links .linkish {
+  margin: 0;
+}
+
 #reset-all-settings {
   display: block;
   width: 100%;
