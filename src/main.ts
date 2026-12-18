@@ -6338,6 +6338,13 @@ window.addEventListener("DOMContentLoaded", () => {
     setSettings(false);
     showChangelogDialog(t("dialog.changelog"), parseChangelog());
   });
+  document.querySelector("#site-links")!.addEventListener("click", (e) => {
+    const link = (e.target as HTMLElement).closest<HTMLElement>("[data-link]");
+    if (!link) return;
+    void invoke("open_link", { url: link.dataset.link }).catch((err) => {
+      document.querySelector("#status")!.textContent = t("footer.openLinkFailed", { err: String(err) });
+    });
+  });
   document.querySelectorAll<HTMLElement>(".acc-head").forEach((head) => {
     head.addEventListener("click", () => head.parentElement!.classList.toggle("open"));
   });
