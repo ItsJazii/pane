@@ -173,6 +173,8 @@ const en: Dict = {
     "Restores every preference to its default and re-detects installed tools. API keys and your usage history stay. Proxy changes still need a restart.",
   "settings.resetAll": "Reset all settings",
   "settings.changelog": "What's new · Changelog",
+  "settings.website": "Website",
+  "settings.github": "GitHub",
   "settings.customizeHint":
     "Providers, row order, and tray-strip stars live in Customize (☰ in the sidebar). Star up to 2 metrics per provider there to show them as tray icons.",
 
@@ -617,6 +619,8 @@ const zh: Dict = {
     "把所有偏好恢复成默认值，并重新检测已安装的工具。API 密钥和用量记录会保留。代理更改仍需重启。",
   "settings.resetAll": "重置全部设置",
   "settings.changelog": "更新说明 · 更新日志",
+  "settings.website": "官网",
+  "settings.github": "GitHub",
   "settings.customizeHint":
     "服务开关、行顺序和托盘加星在「自定义」里（侧栏的 ☰）。每个服务最多加星 2 项，作为托盘图标。",
 
@@ -1022,6 +1026,8 @@ const ru: Dict = {
     "Вернёт все настройки к значениям по умолчанию и заново найдёт установленные инструменты. Ключи API и история использования останутся. Смена прокси по-прежнему требует перезапуска.",
   "settings.resetAll": "Сбросить все настройки",
   "settings.changelog": "Что нового · Журнал изменений",
+  "settings.website": "Сайт",
+  "settings.github": "GitHub",
   "settings.customizeHint":
     "Сервисы, порядок строк и звёзды трея — в «Настройка» (☰ в боковой панели). Там можно отметить до 2 показателей на сервис — они появятся значками в трее.",
 
