@@ -104,7 +104,7 @@ fn cli_config_key(raw: &str) -> Option<String> {
 /// plan. Only a card with nothing takes the key as its main key.
 pub fn has_any_source() -> bool {
     source_exists(
-        mcode_login().is_some(),
+        mcode_login().is_ok(),
         resolved_api_key().is_some(),
         !super::minimax_accounts::cards().is_empty(),
     )
@@ -119,7 +119,7 @@ fn source_exists(signed_in: bool, resolved_key: bool, any_plan: bool) -> bool {
 /// (Settings, environment, CLI config) is only its fallback. Never a key
 /// that is saved as a plan.
 pub fn main_rows_key() -> Option<String> {
-    if mcode_login().is_some() {
+    if mcode_login().is_ok() {
         None
     } else {
         find_api_key()
@@ -141,25 +141,16 @@ pub async fn snapshot() -> Snapshot {
 
 async fn fetch() -> Result<Snapshot, String> {
     let key = find_api_key();
-    if let Some(login) = mcode_login() {
-        match fetch_via_mcode(&login).await {
-            Ok(s) => return Ok(s),
-            Err(e) => {
-                if let Some(key) = &key {
-                    eprintln!("[pane] minimax: mcode login: {e}");
-                    return fetch_via_key(key).await;
-                }
-                return Err(e);
+    match (mcode_login(), key) {
+        (Ok(login), fallback) => match (fetch_via_mcode(&login).await, fallback) {
+            (Err(e), Some(key)) => {
+                eprintln!("[pane] minimax: mcode login: {e}");
+                fetch_via_key(&key).await
             }
-        }
-    }
-    match key {
-        Some(key) => fetch_via_key(&key).await,
-        None => Ok(Snapshot::no_credentials(
-            ID,
-            NAME,
-            "Open MiniMax Code (mcode) to refresh its sign-in, or paste a MiniMax key in Settings.",
-        )),
+            (result, _) => result,
+        },
+        (Err(_), Some(key)) => fetch_via_key(&key).await,
+        (Err(reason), None) => Ok(reason.snapshot()),
     }
 }
 
@@ -414,10 +405,33 @@ struct McodeLogin {
     user_id: String,
 }
 
-/// The mcode sign-in, if a usable (unexpired) access token is on disk:
-/// ~/.minimax/auth/prod/<region>/mcode-public/auth.json, en first then cn.
-fn mcode_login() -> Option<McodeLogin> {
-    let home = dirs::home_dir()?;
+#[derive(Debug, PartialEq, Eq)]
+enum McodeUnavailable {
+    Missing,
+    NeedsRefresh,
+}
+
+impl McodeUnavailable {
+    fn snapshot(self) -> Snapshot {
+        let mut card = Snapshot::no_credentials(
+            ID,
+            NAME,
+            "Open MiniMax Code (mcode) to refresh its sign-in, or paste a MiniMax key in Settings.",
+        );
+        card.login_refresh_needed = self == Self::NeedsRefresh;
+        card
+    }
+}
+
+fn mcode_login() -> Result<McodeLogin, McodeUnavailable> {
+    let home = dirs::home_dir().ok_or(McodeUnavailable::Missing)?;
+    mcode_login_in(&home, chrono::Utc::now().timestamp_millis())
+}
+
+/// Check both regions before reporting a lapsed login: a live CN sign-in
+/// takes precedence over an old Global record.
+fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailable> {
+    let mut reason = McodeUnavailable::Missing;
     for region in [McodeRegion::En, McodeRegion::Cn] {
         let auth = home
             .join(".minimax")
@@ -430,9 +444,13 @@ fn mcode_login() -> Option<McodeLogin> {
             continue;
         };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else { continue };
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let Some(access) = mcode_access_token(&doc, now_ms) else {
-            continue;
+        let access = match mcode_access_token(&doc, now_ms) {
+            Ok(access) => access,
+            Err(McodeUnavailable::Missing) => continue,
+            Err(McodeUnavailable::NeedsRefresh) => {
+                reason = McodeUnavailable::NeedsRefresh;
+                continue;
+            }
         };
         let identity = home
             .join(".minimax")
@@ -450,31 +468,35 @@ fn mcode_login() -> Option<McodeLogin> {
             })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "0".into());
-        return Some(McodeLogin {
-            access,
+        return Ok(McodeLogin {
+            access: access.to_owned(),
             region,
             user_id,
         });
     }
-    None
+    Err(reason)
 }
 
-/// The access token from mcode's auth.json: the live prod record with
-/// the latest expiry — expired records, unrelated records in the same
-/// file, and tokens within a minute of lapsing are all skipped.
-fn mcode_access_token(doc: &Value, now_ms: i64) -> Option<String> {
-    doc.get("records")
-        .and_then(Value::as_object)?
+/// Only a real production record can trigger the refresh notice. Do not
+/// return a token if even the latest usable record has under a minute left.
+fn mcode_access_token(doc: &Value, now_ms: i64) -> Result<&str, McodeUnavailable> {
+    let (expiry, token) = doc
+        .get("records")
+        .and_then(Value::as_object)
+        .ok_or(McodeUnavailable::Missing)?
         .iter()
         .filter(|(k, _)| k.starts_with(MCODE_RECORD_PREFIX))
         .filter_map(|(_, rec)| {
             let expiry = rec.get("expiresAtMs").and_then(Value::as_i64)?;
             let token = rec.get("accessToken").and_then(Value::as_str)?.trim();
-            (expiry > now_ms + 60_000 && !token.is_empty())
-                .then(|| (expiry, token.to_string()))
+            (expiry > 0 && !token.is_empty()).then_some((expiry, token))
         })
         .max_by_key(|(expiry, _)| *expiry)
-        .map(|(_, token)| token)
+        .ok_or(McodeUnavailable::Missing)?;
+    if expiry <= now_ms + 60_000 {
+        return Err(McodeUnavailable::NeedsRefresh);
+    }
+    Ok(token)
 }
 
 /// JS encodeURIComponent: every byte except A-Z a-z 0-9 - _ . ! ~ * ' ( )
@@ -1177,7 +1199,58 @@ mod tests {
     }
 
     #[test]
+    fn expired_login_survives_folding_without_staling_an_extra_plan() {
+        use crate::providers::{Metric, Snapshot};
+
+        let now = 1_800_000_000_000;
+        let home = std::env::temp_dir().join(format!("pane-mmx-login-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let missing = super::mcode_login_in(&home, now).err().unwrap().snapshot();
+        assert!(!missing.login_refresh_needed);
+        let write_record = |region: &str, expiry: i64| {
+            let dir = home.join(".minimax/auth/prod").join(region).join("mcode-public");
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = json!({"records": {
+                (format!("com.minimax.mcode.oauth.prod.{region}")):
+                    {"expiresAtMs": expiry, "accessToken": "synthetic"}
+            }});
+            std::fs::write(dir.join("auth.json"), record.to_string()).unwrap();
+        };
+        let extra = Snapshot::ok(
+            "minimax@x", "MiniMax · Explore", None,
+            vec![Metric::progress("Weekly", 6.0, None)],
+        );
+        write_record("en", now - 1);
+        let expired = super::mcode_login_in(&home, now).err().unwrap().snapshot();
+        assert_eq!(expired.status, "no_credentials");
+        assert!(expired.login_refresh_needed);
+        let mut cards = vec![expired, extra.clone()];
+        crate::fold_minimax_accounts_into_main(&mut cards);
+        assert!(cards[0].login_refresh_needed);
+        assert_eq!(cards[0].status, "ok");
+        assert!(!cards[0].stale && !cards[0].attempt_failed);
+        assert_eq!(cards[0].metrics.len(), 1);
+        assert_eq!(cards[0].metrics[0].label, "Weekly · Explore");
+        assert_eq!(cards[0].metrics[0].used_percent, Some(6.0));
+
+        write_record("cn", now + 3_600_000);
+        let renewed = super::mcode_login_in(&home, now).unwrap();
+        assert_eq!(renewed.region.dir(), "cn");
+        let main = Snapshot::ok(
+            "minimax", "MiniMax", Some("Build".into()),
+            vec![Metric::progress("Weekly", 12.0, None)],
+        );
+        let mut cards = vec![main, extra];
+        crate::fold_minimax_accounts_into_main(&mut cards);
+        assert!(!cards[0].login_refresh_needed);
+        assert_eq!(cards[0].metrics.len(), 2);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn mcode_auth_file_usable_and_expired() {
+        use super::McodeUnavailable::{Missing, NeedsRefresh};
+
         let now = 1_800_000_000_000;
         let usable = json!({
             "schemaVersion": 1,
@@ -1192,7 +1265,7 @@ mod tests {
         });
         assert_eq!(
             super::mcode_access_token(&usable, now).map(|t| t.len()),
-            Some(60)
+            Ok(60)
         );
 
         // Within a minute of expiry is not usable.
@@ -1204,7 +1277,8 @@ mod tests {
                 }
             }
         });
-        assert_eq!(super::mcode_access_token(&dying, now), None);
+        assert_eq!(super::mcode_access_token(&dying, now), Err(NeedsRefresh));
+        assert_eq!(super::mcode_access_token(&dying, now + 60_000), Err(NeedsRefresh));
 
         // No prod-prefixed record: unrelated records are never used.
         let other = json!({
@@ -1215,7 +1289,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(super::mcode_access_token(&other, now), None);
+        assert_eq!(super::mcode_access_token(&other, now), Err(Missing));
 
         // An expired prod record must not win over a live one.
         let mixed = json!({
@@ -1232,7 +1306,7 @@ mod tests {
         });
         assert_eq!(
             super::mcode_access_token(&mixed, now).map(|t| t.len()),
-            Some(48)
+            Ok(48)
         );
 
         // Two live records: the one with the later expiry wins.
@@ -1250,11 +1324,11 @@ mod tests {
         });
         assert_eq!(
             super::mcode_access_token(&two, now).map(|t| t.len()),
-            Some(48)
+            Ok(48)
         );
 
         // No records at all → nothing.
-        assert_eq!(super::mcode_access_token(&json!({"records": {}}), now), None);
+        assert_eq!(super::mcode_access_token(&json!({"records": {}}), now), Err(Missing));
     }
 
     #[test]
@@ -1703,7 +1777,7 @@ mod tests {
     #[ignore]
     fn live_probe_mcode() {
         tauri::async_runtime::block_on(async {
-            let Some(login) = super::mcode_login() else {
+            let Ok(login) = super::mcode_login() else {
                 eprintln!("mcode login: none usable (auth.json missing or token expired)");
                 return;
             };

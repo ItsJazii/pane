@@ -385,7 +385,11 @@ the Grok CLI, or only the desktop app, still gets the card.
   `MINIMAX_API_KEY`, or
   `%USERPROFILE%\.minimax\config.yaml` (exactly
   `provider.minimax.options.apiKey` — a same-named key under another
-  provider's section is never used); local spend from
+  provider's section is never used). If the MiniMax Code login expires
+  without a fallback key, Pane shows a reminder alongside any other
+  plans. Open `mcode`, run `/status` inside it, sign in if prompted,
+  then refresh Pane. The other plans keep updating independently.
+- **Local spend:** from
   `%USERPROFILE%\.minimax\sqlite.db` (the Agent CLI's per-turn
   token_usage table, frozen July 2026 but still read for its history)
   plus mcode's `%USERPROFILE%\.minimax\v2\sqlite\runtime-state.sqlite`
