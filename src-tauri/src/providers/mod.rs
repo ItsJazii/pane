@@ -177,6 +177,9 @@ pub struct Snapshot {
     pub metrics: Vec<Metric>,
     pub stale: bool,
     pub warning: Option<String>,
+    /// A signed-in source needs renewal even if other plans on this card are fresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_refresh_needed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -196,6 +199,7 @@ impl Snapshot {
             metrics,
             stale: false,
             warning: None,
+            login_refresh_needed: false,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,
@@ -212,6 +216,7 @@ impl Snapshot {
             metrics: vec![],
             stale: false,
             warning: None,
+            login_refresh_needed: false,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,
@@ -228,6 +233,7 @@ impl Snapshot {
             metrics: vec![],
             stale: false,
             warning: None,
+            login_refresh_needed: false,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,

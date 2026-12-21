@@ -1986,6 +1986,8 @@ fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
         let mut card = providers::Snapshot::ok("minimax", "MiniMax", None, Vec::new());
         card.fetched_at = None;
         if let Some(at) = at {
+            // A working extra key shouldn't hide a lapsed MiniMax Code login.
+            card.login_refresh_needed = all[at].login_refresh_needed;
             if all[at].status == "error" {
                 card.warning = all[at].error.take();
                 card.attempt_failed = true;
@@ -6967,6 +6969,7 @@ mod minimax_account_card_tests {
         assert_eq!((all[0].id.as_str(), all[0].status.as_str()), ("minimax", "ok"));
         assert_eq!(all[0].metrics[0].label, "5 Hours · Explore");
         assert!(all[0].warning.is_none());
+        assert!(!all[0].login_refresh_needed);
 
         // The signed-in plan failing with nothing cached: its error stays
         // on the card as a note, the account's bars still show.

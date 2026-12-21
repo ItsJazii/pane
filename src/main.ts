@@ -101,6 +101,7 @@ interface Snapshot {
   metrics: Metric[];
   stale: boolean;
   warning: string | null;
+  login_refresh_needed?: boolean;
   dashboard_url?: string | null;
 }
 
@@ -1589,12 +1590,13 @@ function renderCard(s: Snapshot): string {
     s.status === "no_credentials" &&
     LOCAL_SPEND_CARDS.has(s.id) &&
     Boolean(localSpend);
+  const refreshLogin = s.id === "minimax" && s.login_refresh_needed;
+  const notice = refreshLogin || s.status !== "ok"
+    ? `<p class="placeholder">${escapeHtml(refreshLogin ? t("card.minimaxRefresh") : s.error ?? t("card.notConnected"))}</p>`
+    : "";
   if (s.status === "ok" || keylessSpend) {
     const L = providerFamily(s.id) === "sub2api" ? sub2ApiLiveLayout(s.metrics, providerLayout(s.id)) : providerLayout(s.id);
     const spend = keylessSpend ? localSpend : spendFor(s.id);
-    const notice = keylessSpend
-      ? `<p class="placeholder">${escapeHtml(s.error ?? t("card.notConnected"))}</p>`
-      : "";
     const spendKey = (k: string) =>
       k === TREND_KEY || SPEND_KEYS.some(([label]) => label === k);
     if (config.minimal) {
@@ -1627,7 +1629,7 @@ function renderCard(s: Snapshot): string {
       }
     }
   } else {
-    body = `<p class="placeholder">${escapeHtml(s.error ?? t("card.notConnected"))}</p>`;
+    body = notice;
   }
 
   const stale = s.stale
