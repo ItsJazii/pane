@@ -149,7 +149,8 @@ pub(crate) enum QuotaSource {
 }
 
 pub(crate) struct CacheContext {
-    code: Option<QuotaSource>,
+    // The winning live login, or each region's selected record if both lapsed.
+    code: Vec<QuotaSource>,
     key: Option<QuotaSource>,
     expired: bool,
 }
@@ -159,11 +160,16 @@ impl CacheContext {
         Self::from_sources(mcode_login(), find_api_key().as_deref())
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_home(home: &Path, now: i64, key: Option<&str>) -> Self {
+        Self::from_sources(mcode_login_in(home, now), key)
+    }
+
     fn from_sources(login: Result<McodeLogin, McodeUnavailable>, key: Option<&str>) -> Self {
         let (code, expired) = match login {
-            Ok(login) => (Some(login.source), false),
-            Err(McodeUnavailable::NeedsRefresh(source)) => (Some(source), true),
-            Err(McodeUnavailable::Missing) => (None, false),
+            Ok(login) => (vec![login.source], false),
+            Err(McodeUnavailable::NeedsRefresh(sources)) => (sources, true),
+            Err(McodeUnavailable::Missing) => (Vec::new(), false),
         };
         Self {
             code,
@@ -175,19 +181,21 @@ impl CacheContext {
     /// A key can also answer when a live Code request fails.
     pub(crate) fn accepts_result(&self, source: &QuotaSource) -> bool {
         match source {
-            QuotaSource::Code(_) | QuotaSource::Unidentified => self.code.as_ref() == Some(source),
+            QuotaSource::Code(_) | QuotaSource::Unidentified => self.code.contains(source),
             QuotaSource::Key(_) => self.key.as_ref() == Some(source),
         }
     }
 
     pub(crate) fn matches_cache(&self, snap: &Snapshot) -> bool {
-        let expected = if self.expired {
-            self.key.as_ref().or(self.code.as_ref())
-        } else {
-            self.code.as_ref().or(self.key.as_ref())
-        };
-        matches!(expected, Some(QuotaSource::Code(_) | QuotaSource::Key(_)))
-            && snap.minimax_source.as_ref() == expected
+        match snap.minimax_source.as_ref() {
+            // A locally live login can still fail (for example, no workspace).
+            // The unchanged fallback's reading retains its normal one-day TTL.
+            Some(source @ QuotaSource::Key(_)) => self.key.as_ref() == Some(source),
+            Some(source @ QuotaSource::Code(_)) => {
+                (!self.expired || self.key.is_none()) && self.code.contains(source)
+            }
+            Some(QuotaSource::Unidentified) | None => false,
+        }
     }
 
     pub(crate) fn needs_refresh(&self) -> bool {
@@ -470,7 +478,7 @@ struct McodeLogin {
 
 enum McodeUnavailable {
     Missing,
-    NeedsRefresh(QuotaSource),
+    NeedsRefresh(Vec<QuotaSource>),
 }
 
 impl McodeUnavailable {
@@ -493,7 +501,7 @@ fn mcode_login() -> Result<McodeLogin, McodeUnavailable> {
 /// Check both regions before reporting a lapsed login: a live CN sign-in
 /// takes precedence over an old Global record.
 fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailable> {
-    let mut latest_expired = None;
+    let mut expired = Vec::new();
     for region in [McodeRegion::En, McodeRegion::Cn] {
         let auth = home
             .join(".minimax")
@@ -536,9 +544,9 @@ fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailab
             )))
         };
         let Some(access) = record.access else {
-            if latest_expired.as_ref().is_none_or(|(at, _)| record.expiry > *at) {
-                latest_expired = Some((record.expiry, source));
-            }
+            // Expiry order across regions says nothing about which login
+            // supplied the last reading. A live login still wins immediately.
+            expired.push(source);
             continue;
         };
         return Ok(McodeLogin {
@@ -548,9 +556,10 @@ fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailab
             source,
         });
     }
-    Err(match latest_expired {
-        Some((_, source)) => McodeUnavailable::NeedsRefresh(source),
-        None => McodeUnavailable::Missing,
+    Err(if expired.is_empty() {
+        McodeUnavailable::Missing
+    } else {
+        McodeUnavailable::NeedsRefresh(expired)
     })
 }
 
@@ -1401,6 +1410,81 @@ mod tests {
         cached.snap.minimax_source = None; // Before source-bound caching.
         assert!(frozen_minimax(&cached, &context(), later).is_none());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn both_regions_expiring_preserves_the_last_live_source_only_while_present() {
+        use super::{mcode_login_in, CacheContext};
+        use crate::providers::{Metric, Snapshot};
+        use crate::{frozen_minimax, CachedSnap};
+
+        let home = std::env::temp_dir().join(format!("pane-mmx-regions-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let at = 1_800_000_000_000;
+        let later = at + 3 * 3_600_000;
+        let write = |region: &str, account: &str, expires: i64| {
+            let dir = home.join(".minimax/auth/prod").join(region).join("mcode-public");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("auth.json");
+            let auth = json!({"records": {
+                (format!("com.minimax.mcode.oauth.prod.{region}\0{account}")):
+                    {"expiresAtMs": expires, "accessToken": "synthetic"}
+            }});
+            std::fs::write(&path, auth.to_string()).unwrap();
+            path
+        };
+        let global = write("en", "global", at + 3_600_000);
+        write("cn", "china", at + 7_200_000);
+        let saved = |time| {
+            let login = mcode_login_in(&home, time).ok().unwrap();
+            let mut snap = Snapshot::ok("minimax", "MiniMax", None, vec![
+                Metric::progress("Weekly", 50.0, None),
+            ]);
+            snap.minimax_source = Some(login.source);
+            CachedSnap { at: time, snap }
+        };
+        let first = saved(at);
+        let second = saved(at + 3_600_000);
+        let expired = || CacheContext::from_home(&home, later, None);
+        assert!(!CacheContext::from_home(&home, second.at, None).matches_cache(&first.snap));
+        assert!(frozen_minimax(&first, &expired(), later).is_some());
+        assert!(frozen_minimax(&second, &expired(), later).is_some());
+        std::fs::remove_file(global).unwrap();
+        assert!(frozen_minimax(&first, &expired(), later).is_none());
+        write("en", "replacement", at + 3_600_000);
+        assert!(frozen_minimax(&first, &expired(), later).is_none());
+        assert!(frozen_minimax(&second, &expired(), later).is_some());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn unchanged_fallback_survives_offline_code_but_never_gets_unlimited_replay() {
+        use super::{CacheContext, McodeLogin, McodeRegion, QuotaSource};
+        use crate::providers::{key_fingerprint, Metric, Snapshot};
+        use crate::{frozen_minimax, restore_last_success_after_error, CachedSnap, SNAPSHOT_CACHE_MS};
+
+        let live = |key| CacheContext::from_sources(Ok(McodeLogin {
+            access: "synthetic".into(),
+            region: McodeRegion::En,
+            user_id: "1".into(),
+            source: QuotaSource::Code("code".into()),
+        }), key);
+        let mut snap = Snapshot::ok("minimax", "MiniMax", None,
+            vec![Metric::progress("Weekly", 22.0, None)]);
+        snap.minimax_source = Some(QuotaSource::Key(key_fingerprint("fallback")));
+        let cached = CachedSnap { at: 1000, snap };
+        let offline = || Snapshot::error("minimax", "MiniMax", "offline".into());
+        assert!(live(Some("fallback")).matches_cache(&cached.snap));
+        assert!(!live(Some("replacement")).matches_cache(&cached.snap));
+        assert!(!live(None).matches_cache(&cached.snap));
+        let mut failed = offline();
+        assert!(restore_last_success_after_error(&mut failed, &cached.snap, 600_000));
+        assert!(failed.stale && failed.metrics[0].last_known_at.is_none());
+        assert!(!restore_last_success_after_error(&mut offline(), &cached.snap, SNAPSHOT_CACHE_MS + 1));
+        let expired = CacheContext::from_sources(
+            Err(super::McodeUnavailable::NeedsRefresh(vec![QuotaSource::Code("code".into())])), None,
+        );
+        assert!(frozen_minimax(&cached, &expired, 2_000).is_none());
     }
 
     #[test]

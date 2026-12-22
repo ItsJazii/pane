@@ -1248,21 +1248,36 @@ fn persist_last_ok(map: &HashMap<String, CachedSnap>) -> Result<(), String> {
 }
 
 fn forget_provider_snapshots(ids: &[String]) -> Result<(), String> {
-    forget_provider_snapshots_inner(ids, false)
+    forget_provider_snapshots_inner(ids, SnapshotClear::All)
 }
 
-/// Drop cached snapshots for `ids`. Memory, fail-state, alerts, and the
-/// local HTTP publication are always cleared so a failed disk write cannot
-/// keep serving the old account. `persist_even_if_unchanged` rewrites the
-/// cache file on retry after a persist failure (memory may already be clean).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotClear {
+    All,
+    ApiKey,
+}
+
+fn key_owns_snapshot(id: &str, cached: &CachedSnap) -> bool {
+    // A verified Code login is independent of the Settings key. Its
+    // fingerprint is still checked on every restore, including startup.
+    id != "minimax" || !matches!(
+        cached.snap.minimax_source, Some(providers::minimax::QuotaSource::Code(_))
+    )
+}
+
+/// Clear publications, fail-state and alerts even if a disk write fails.
+/// Key changes also rewrite the file on retry when memory is already clean.
 fn forget_provider_snapshots_inner(
     ids: &[String],
-    persist_even_if_unchanged: bool,
+    scope: SnapshotClear,
 ) -> Result<(), String> {
     let mut map = last_ok().lock().unwrap();
     let mut next = map.clone();
     let mut changed = false;
     for id in ids {
+        if scope == SnapshotClear::ApiKey && next.get(id).is_some_and(|c| !key_owns_snapshot(id, c)) {
+            continue;
+        }
         changed |= next.remove(id).is_some();
     }
     *map = next.clone();
@@ -1273,7 +1288,7 @@ fn forget_provider_snapshots_inner(
         alerts::forget_snapshot(id);
     }
     httpapi::forget_snapshots(ids);
-    if changed || persist_even_if_unchanged {
+    if changed || scope == SnapshotClear::ApiKey {
         persist_last_ok(&next)?;
     }
     Ok(())
@@ -3329,7 +3344,7 @@ fn api_key_context_is_dirty(dir: &Path, provider: &str) -> bool {
     }
     {
         let cache = last_ok().lock().unwrap();
-        if snapshot_ids.iter().any(|id| cache.contains_key(id)) {
+        if snapshot_ids.iter().any(|id| cache.get(id).is_some_and(|c| key_owns_snapshot(id, c))) {
             return true;
         }
     }
@@ -3355,7 +3370,7 @@ fn invalidate_api_key_context(dir: &Path, provider: &str) -> Result<(), String> 
     let snapshot_ids = api_key_snapshot_ids(provider);
     let baseline_ids = api_key_baseline_ids(provider);
     let _mutation = KeyCardMutationGuard::begin(snapshot_ids.clone());
-    let snap_err = forget_provider_snapshots_inner(&snapshot_ids, true)
+    let snap_err = forget_provider_snapshots_inner(&snapshot_ids, SnapshotClear::ApiKey)
         .err()
         .map(context_cleanup_error);
     let base_err = providers::forget_credit_baselines_in(dir, &baseline_ids)
@@ -3490,7 +3505,7 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
     let _mutation = was_fallback.then(|| KeyCardMutationGuard::begin(vec!["minimax".into()]));
     let account = providers::minimax_accounts::add("", key)?;
     if was_fallback {
-        forget_provider_snapshot("minimax")?;
+        forget_provider_snapshots_inner(&["minimax".into()], SnapshotClear::ApiKey)?;
     }
     Ok(MinimaxKeySave::Account { account })
 }
@@ -5452,6 +5467,42 @@ mod tests {
             tmp.dir.join("minimax-plan.json").exists(),
             "re-saving an unchanged key must not drop the remembered tier"
         );
+    }
+
+    #[test]
+    fn clearing_minimax_key_preserves_only_verified_code_readings() {
+        use crate::providers::minimax::{CacheContext, QuotaSource};
+        let tmp = TempConfig::new();
+        let _minimax = SnapCacheGuard::new("minimax");
+        let auth = tmp.dir.join(".minimax/auth/prod/en/mcode-public");
+        std::fs::create_dir_all(&auth).unwrap();
+        let record = "com.minimax.mcode.oauth.prod.en\0account";
+        let data = serde_json::json!({"records": {
+            (record): {"expiresAtMs": 2_000, "accessToken": "synthetic"}
+        }});
+        std::fs::write(auth.join("auth.json"), data.to_string()).unwrap();
+        let later = 2 * SNAPSHOT_CACHE_MS;
+        let expired = CacheContext::from_home(&tmp.dir, later, None);
+        seed_cached_ok("minimax", "MiniMax");
+        let source = crate::providers::key_fingerprint(&format!("en\0{}\0{record}", "0"));
+        last_ok().lock().unwrap().get_mut("minimax").unwrap().snap.minimax_source =
+            Some(QuotaSource::Code(source));
+        let clear_and_restore = || {
+            set_api_key_in(&tmp.dir, "minimax", "").unwrap();
+            let cached = last_ok().lock().unwrap()["minimax"].clone();
+            assert_eq!(super::frozen_minimax(&cached, &expired, later).unwrap().fetched_at, Some(1_000));
+        };
+        clear_and_restore();
+        set_api_key_in(&tmp.dir, "minimax", "synthetic-fallback").unwrap();
+        let before = key_card_snapshot_generations(["minimax".into()]);
+        clear_and_restore();
+        assert_ne!(before, key_card_snapshot_generations(["minimax".into()]));
+        for source in [Some(QuotaSource::Key("key".into())), Some(QuotaSource::Unidentified), None] {
+            seed_cached_ok("minimax", "MiniMax");
+            last_ok().lock().unwrap().get_mut("minimax").unwrap().snap.minimax_source = source;
+            set_api_key_in(&tmp.dir, "minimax", "").unwrap();
+            assert!(!last_ok().lock().unwrap().contains_key("minimax"));
+        }
     }
 
     #[test]
