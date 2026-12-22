@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.10 — 2026-12-22
+
+### Fixed
+- **MiniMax Code quotas no longer disappear when access expires (#366, #367).**
+  If there's no fallback key, Pane keeps the last verified bars for that
+  login, even after a restart. **Outdated** and the original update time
+  identify those rows. They won't trigger alerts or show reset countdowns.
+  Other MiniMax plans keep updating independently.
+- **After upgrading**, Pane needs one successful reading to know which
+  login owns the bars. If they're missing, open `mcode`, run `/status`
+  and refresh Pane. Once MiniMax Code renews access, the next successful
+  refresh replaces the old readings.
+
+### Added
+- **Website and GitHub links in Settings (#365).** Open Pane's website
+  or repository from the links below the changelog.
+
 ## 0.5.9 — 2026-12-16
 
 ### Added
