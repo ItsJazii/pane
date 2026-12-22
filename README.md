@@ -222,6 +222,10 @@ whatever the community asks for loudest.
 - **Codex API balance** — click **API balance** on the full Codex card
   to open OpenAI Platform billing in your browser. The credits shown in
   Pane are Codex credits, separate from your organization's API balance.
+- **MiniMax Code quotas** — if access expires without a fallback key,
+  Pane keeps the last verified bars for that login and marks them
+  **Outdated** with the time of the reading. Other plans keep updating.
+  See [MiniMax setup and recovery](docs/providers.md#minimax).
 - **Signed auto-updates** — Pane checks for updates every time you open
   it (and every 4 hours in the background); when a release is out, the
   footer version stamp becomes an Update button — one click downloads,
@@ -246,7 +250,9 @@ whatever the community asks for loudest.
 - **Share cards** — hover a card, click ⧉, and paste anywhere: the copy
   is exactly what the card shows (bars, pace hints, trend — buttons and
   links stripped), framed with the Pane icon and tagline.
-- **Quick links** — Status / Dashboard shortcuts on every card.
+- **Quick links** — open a provider's status page or dashboard from its
+  card. Find Pane's website and GitHub repository below the changelog in
+  Settings.
 - **[Local HTTP API](docs/local-http-api.md)** — `GET
   http://127.0.0.1:6736/v1/usage` for scripts, Rainmeter widgets, stream
   overlays; same wire format as the Mac app, but with no CORS headers

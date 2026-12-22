@@ -1,9 +1,9 @@
 # Roadmap — full Mac parity (and beyond)
 
-**Status (v0.5.9, 2026-12-16): every wave below is shipped.** Pane now
-reads quotas after Antigravity's unified sign-in and links to OpenAI
-Platform billing from the Codex card. Pane has full feature parity with the
-macOS original plus 24 providers (Cursor and Grok are now one Grok
+**Status (v0.5.10, 2026-12-22): every wave below is shipped.** Pane keeps
+the last verified MiniMax Code quotas visible when access expires and
+links to the website and GitHub from Settings. Pane has full feature
+parity with the macOS original plus 24 providers (Cursor and Grok are now one Grok
 card; Droid/Factory with local spend landed; Antigravity gained local
 spend), several MiniMax plans on one card, multi-site One/New API key
 management,
