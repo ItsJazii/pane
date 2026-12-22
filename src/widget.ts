@@ -105,7 +105,8 @@ function paintTicker(): void {
   const icon = span("provider-icon");
   icon.innerHTML = card.querySelector(".provider-icon")?.innerHTML ?? ""; // the app's own SVG
   icon.style.color = deps?.brandColor(card.dataset.provider ?? "") ?? "";
-  const title = span("ticker-title", text(row?.querySelector(".metric-label")));
+  const marker = row?.querySelector(".last-known") ? "⚠ " : "";
+  const title = span("ticker-title", marker + text(row?.querySelector(".metric-label")));
   title.prepend(span("ticker-name", text(card.querySelector(".provider-name"))));
 
   // "Resets in 2h 13m" → "↻ 2h 13m", "Expires in 2h" → "⌛ 2h": the icon

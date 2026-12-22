@@ -52,7 +52,11 @@ All MiniMax plans are published as one card at `/v1/usage/minimax`.
 `plan` describes the main plan (or is `null` if there is none); extra plan
 rows have labels such as `5 Hours · Work` and `Weekly · Work`. The internal
 `minimax@<id>` snapshots are folded into that card before publishing, so
-`/v1/usage/minimax@<id>` returns 404.
+`/v1/usage/minimax@<id>` returns 404. If the MiniMax Code login expires
+and Pane retains its previous readings, the card reports `stale: true`.
+Those lines also carry `stale: true` and their original `fetchedAt`;
+`resetsAt` and `periodDurationMs` are null on frozen bars. Other plans
+can still update independently.
 
 For `/v1/usage/antigravity`, a unified CLI sign-in can return `"plan": null`
 with valid quota lines. Use `status` and `stale` to check the result, not

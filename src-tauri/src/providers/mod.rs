@@ -43,6 +43,9 @@ pub struct Metric {
     pub value: Option<String>,
     pub resets_at: Option<i64>,
     pub period_ms: Option<i64>,
+    /// Timestamp of a frozen reading, independent of other plans on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_at: Option<i64>,
     /// True when `resets_at` is an expiry — the row's value is lost at
     /// that moment, not renewed. Skipped in JSON when false so older
     /// caches and snapshots decode unchanged.
@@ -70,6 +73,7 @@ impl Metric {
             value: None,
             resets_at: None,
             period_ms: None,
+            last_known_at: None,
             expires: false,
         }
     }
@@ -94,6 +98,7 @@ impl Metric {
             value: Some(format!("{shown} of the pool")),
             resets_at: None,
             period_ms: None,
+            last_known_at: None,
             expires: false,
         }
     }
@@ -107,6 +112,7 @@ impl Metric {
             value: Some(value),
             resets_at: None,
             period_ms: None,
+            last_known_at: None,
             expires: false,
         }
     }
@@ -132,6 +138,7 @@ impl Metric {
                 .as_ref()
                 .and_then(|c| c.iter().filter_map(|credit| credit.expires_at).min()),
             period_ms: None,
+            last_known_at: None,
             expires: false,
         }
     }
@@ -180,6 +187,9 @@ pub struct Snapshot {
     /// A signed-in source needs renewal even if other plans on this card are fresh.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub login_refresh_needed: bool,
+    /// Local cache provenance only. Removed before folding/publishing the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) minimax_source: Option<minimax::QuotaSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -200,6 +210,7 @@ impl Snapshot {
             stale: false,
             warning: None,
             login_refresh_needed: false,
+            minimax_source: None,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,
@@ -217,6 +228,7 @@ impl Snapshot {
             stale: false,
             warning: None,
             login_refresh_needed: false,
+            minimax_source: None,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,
@@ -234,6 +246,7 @@ impl Snapshot {
             stale: false,
             warning: None,
             login_refresh_needed: false,
+            minimax_source: None,
             fetched_at: None,
             attempt_failed: false,
             dashboard_url: None,

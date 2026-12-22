@@ -271,10 +271,15 @@ fn format_provider_line(
             crate::i18n::metric_label(locale, first.value.as_deref().unwrap_or("Unknown")));
         return append_sub2api_status(line, snapshot, &first.label, locale);
     }
-    let mut line = crate::i18n::pct_left(locale, &name, &first.label, percent_left(first));
+    let marked_name = if first.last_known_at.is_some() { format!("{name} ⚠") } else { name };
+    let mut line = crate::i18n::pct_left(locale, &marked_name, &first.label, percent_left(first));
     let resolved = crate::i18n::resolved_locale(locale);
     let separator = if resolved == "zh" { "，" } else { ", " };
     for metric in metrics {
+        line.push_str(separator);
+        if metric.last_known_at.is_some() {
+            line.push_str("⚠ ");
+        }
         let fragment = {
             let label = crate::i18n::metric_label(locale, &metric.label);
             match resolved {
@@ -283,7 +288,6 @@ fn format_provider_line(
                 _ => format!("{label}: {:.0}% left", percent_left(metric)),
             }
         };
-        line.push_str(separator);
         line.push_str(&fragment);
     }
     append_sub2api_status(line, snapshot, &first.label, locale)

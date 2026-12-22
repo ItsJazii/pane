@@ -71,7 +71,7 @@ pub(crate) fn provider_json(s: &Snapshot, fetched_at: &str) -> Value {
         .metrics
         .iter()
         .map(|m| {
-            if m.kind == "progress" {
+            let mut output = if m.kind == "progress" {
                 let mut line = json!({
                     "type": "progress",
                     "label": m.label,
@@ -111,7 +111,12 @@ pub(crate) fn provider_json(s: &Snapshot, fetched_at: &str) -> Value {
                     "resetsAt": m.resets_at.map(iso8601),
                     "color": Value::Null,
                 })
+            };
+            if let Some(at) = m.last_known_at {
+                output["stale"] = json!(true);
+                output["fetchedAt"] = json!(iso8601(at));
             }
+            output
         })
         .collect();
     // fetchedAt is when the data was last successfully fetched — for a

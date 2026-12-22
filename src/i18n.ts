@@ -222,7 +222,8 @@ const en: Dict = {
   "star.never": "Don't ask again",
 
   "card.notConnected": "Not connected",
-  "card.minimaxRefresh": "MiniMax Code quota tracking paused. Open mcode and run /status.",
+  "card.minimaxRefresh": "Waiting for MiniMax Code to refresh its sign-in.",
+  "card.minimaxLastKnown": "Last updated {when}. These values will refresh when MiniMax Code renews its sign-in.",
   "card.outdated": "⚠ Outdated",
   "card.showMore": "Show more",
   "card.showLess": "Show less",
@@ -669,7 +670,8 @@ const zh: Dict = {
   "star.never": "不再提醒",
 
   "card.notConnected": "未连接",
-  "card.minimaxRefresh": "MiniMax Code 额度跟踪已暂停。请打开 mcode 并运行 /status。",
+  "card.minimaxRefresh": "等待 MiniMax Code 更新登录状态。",
+  "card.minimaxLastKnown": "上次更新：{when}。MiniMax Code 更新登录状态后，额度会自动刷新。",
   "card.outdated": "⚠ 数据过时",
   "card.showMore": "显示更多",
   "card.showLess": "收起",
@@ -1050,7 +1052,8 @@ const ru: Dict = {
   "star.never": "Больше не спрашивать",
 
   "card.notConnected": "Не подключено",
-  "card.minimaxRefresh": "Лимиты MiniMax Code не обновляются. Откройте mcode и выполните /status.",
+  "card.minimaxRefresh": "Ожидание обновления сеанса MiniMax Code.",
+  "card.minimaxLastKnown": "Последнее обновление: {when}. Данные обновятся, когда MiniMax Code продлит сеанс.",
   "card.outdated": "⚠ Данные устарели",
   "card.showMore": "Ещё",
   "card.showLess": "Свернуть",

@@ -173,6 +173,9 @@ pub(crate) fn evaluate_with_season(
             }
         }
         for metric in snapshot.metrics.iter().filter(|m| m.kind == "progress") {
+            if metric.last_known_at.is_some() {
+                continue;
+            }
             // Restored Kimi API rows are last-known, not live — don't
             // fire Almost Out off a wallet timeout.
             if snapshot.id == "kimi"
@@ -418,6 +421,24 @@ mod tests {
         assert!(evaluate(&[make(95.0, false)], &cfg).is_empty());
         assert!(evaluate(&[make(50.0, false)], &cfg).is_empty());
         assert_eq!(evaluate(&[make(95.0, false)], &cfg).len(), 1);
+        forget_snapshot(id);
+    }
+
+    #[test]
+    fn frozen_quota_never_alerts_or_changes_the_live_baseline() {
+        let id = "minimax@frozen-test";
+        let cfg = serde_json::json!({"notifyAlmostOut": true, "notifyReset": true, "locale": "en"});
+        let make = |used, at| {
+            let mut row = crate::providers::Metric::progress("Weekly", used, None);
+            row.last_known_at = at;
+            Snapshot::ok(id, "MiniMax", None, vec![row])
+        };
+        forget_snapshot(id);
+        assert!(evaluate(&[make(50.0, None)], &cfg).is_empty());
+        assert!(evaluate(&[make(95.0, Some(100))], &cfg).is_empty());
+        assert_eq!(evaluate(&[make(95.0, None)], &cfg).len(), 1);
+        assert!(evaluate(&[make(0.0, Some(100))], &cfg).is_empty());
+        assert!(evaluate(&[make(95.0, None)], &cfg).is_empty());
         forget_snapshot(id);
     }
 

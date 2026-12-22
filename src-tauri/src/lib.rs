@@ -1248,21 +1248,36 @@ fn persist_last_ok(map: &HashMap<String, CachedSnap>) -> Result<(), String> {
 }
 
 fn forget_provider_snapshots(ids: &[String]) -> Result<(), String> {
-    forget_provider_snapshots_inner(ids, false)
+    forget_provider_snapshots_inner(ids, SnapshotClear::All)
 }
 
-/// Drop cached snapshots for `ids`. Memory, fail-state, alerts, and the
-/// local HTTP publication are always cleared so a failed disk write cannot
-/// keep serving the old account. `persist_even_if_unchanged` rewrites the
-/// cache file on retry after a persist failure (memory may already be clean).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotClear {
+    All,
+    ApiKey,
+}
+
+fn key_owns_snapshot(id: &str, cached: &CachedSnap) -> bool {
+    // A verified Code login is independent of the Settings key. Its
+    // fingerprint is still checked on every restore, including startup.
+    id != "minimax" || !matches!(
+        cached.snap.minimax_source, Some(providers::minimax::QuotaSource::Code(_))
+    )
+}
+
+/// Clear publications, fail-state and alerts even if a disk write fails.
+/// Key changes also rewrite the file on retry when memory is already clean.
 fn forget_provider_snapshots_inner(
     ids: &[String],
-    persist_even_if_unchanged: bool,
+    scope: SnapshotClear,
 ) -> Result<(), String> {
     let mut map = last_ok().lock().unwrap();
     let mut next = map.clone();
     let mut changed = false;
     for id in ids {
+        if scope == SnapshotClear::ApiKey && next.get(id).is_some_and(|c| !key_owns_snapshot(id, c)) {
+            continue;
+        }
         changed |= next.remove(id).is_some();
     }
     *map = next.clone();
@@ -1273,7 +1288,7 @@ fn forget_provider_snapshots_inner(
         alerts::forget_snapshot(id);
     }
     httpapi::forget_snapshots(ids);
-    if changed || persist_even_if_unchanged {
+    if changed || scope == SnapshotClear::ApiKey {
         persist_last_ok(&next)?;
     }
     Ok(())
@@ -1957,6 +1972,34 @@ fn is_free_plan(plan: &str) -> bool {
     matches!(plan.to_ascii_lowercase().as_str(), "free" | "hobby")
 }
 
+/// Reuse an expired login's last reading without ever writing the restored
+/// copy back. Reset deadlines and pace projections no longer describe it.
+fn frozen_minimax(
+    previous: &CachedSnap,
+    context: &providers::minimax::CacheContext,
+    now: i64,
+) -> Option<providers::Snapshot> {
+    if !context.needs_refresh()
+        || !context.matches_cache(&previous.snap)
+        || previous.snap.status != "ok"
+        || previous.snap.metrics.is_empty()
+        || !(1..=now).contains(&previous.at)
+    {
+        return None;
+    }
+    let mut snap = previous.snap.clone();
+    snap.fetched_at = Some(previous.at);
+    snap.stale = true;
+    snap.attempt_failed = true;
+    snap.login_refresh_needed = false;
+    for metric in &mut snap.metrics {
+        metric.last_known_at = Some(previous.at);
+        metric.resets_at = None;
+        metric.period_ms = None;
+    }
+    Some(snap)
+}
+
 /// One MiniMax card for every plan. Each extra account (`minimax@<id>`,
 /// a saved plan key) keeps its own fetch and cache, but its bars are
 /// shown on the main MiniMax card with the account's name after the row
@@ -1965,6 +2008,14 @@ fn is_free_plan(plan: &str) -> bool {
 /// usage. The main snapshot keeps its plan; without a usable main
 /// snapshot, a fresh `minimax` snapshot has no plan of its own.
 fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
+    if let Some(main) = all.iter_mut().find(|s| s.id == "minimax") {
+        main.minimax_source = None;
+        // Alerts already saw the stale main plan. The folded UI labels
+        // these rows individually, not the independently refreshed plans.
+        if main.metrics.iter().any(|m| m.last_known_at.is_some()) {
+            main.stale = false;
+        }
+    }
     let mut accounts = Vec::new();
     let mut i = 0;
     while i < all.len() {
@@ -2647,11 +2698,12 @@ async fn fetch_usage(
     // Transient server errors (a 503, a timeout) shouldn't blank a card the
     // user was just reading: fall back to the last good snapshot, marked
     // stale so the UI can say "Outdated" with the real error on hover. The
-    // cache survives app restarts. Sub2API keeps explicitly stale history
-    // until its credential context changes; other providers keep the
-    // existing one-day limit.
+    // cache survives app restarts. Sub2API and expired MiniMax Code logins
+    // keep explicitly stale history tied to their original source.
     {
         let cache = last_ok();
+        let minimax = all.iter().any(|s| s.id == "minimax")
+            .then(providers::minimax::CacheContext::current);
         // Cache identity stamp (upstream's Phase 1): if a DIFFERENT account
         // signed into a default home since the cache was written, that
         // family's cached last-good snapshot belongs to the old account —
@@ -2749,6 +2801,34 @@ async fn fetch_usage(
                 if is_credential_scoped_card(&s.id) {
                     let current = key_card_snapshot_generations([s.id.clone()]);
                     if expected_key_card_generations.get(&s.id) != current.get(&s.id) {
+                        continue;
+                    }
+                }
+                if let Some(context) = minimax.as_ref().filter(|_| s.id == "minimax") {
+                    // The CLI may have changed accounts while the requests ran.
+                    if s.minimax_source.as_ref().is_some_and(|source| !context.accepts_result(source)) {
+                        *s = providers::Snapshot::error(
+                            "minimax", "MiniMax", "MiniMax login changed during refresh.".into(),
+                        );
+                    }
+                    if map.get("minimax").is_some_and(|old| {
+                        if s.status == "ok" {
+                            old.snap.minimax_source != s.minimax_source
+                        } else {
+                            !context.matches_cache(&old.snap)
+                        }
+                    }) {
+                        map.remove("minimax");
+                        alerts::forget_snapshot("minimax");
+                        fail_state().lock().unwrap().remove("minimax");
+                        dirty = true;
+                    }
+                    if s.status != "ok" && context.needs_refresh() {
+                        if let Some(last) = map.get("minimax")
+                            .and_then(|c| frozen_minimax(c, context, now_ms))
+                        {
+                            *s = last;
+                        }
                         continue;
                     }
                 }
@@ -3052,11 +3132,6 @@ async fn fetch_usage(
 #[tauri::command]
 fn cached_usage() -> Vec<providers::Snapshot> {
     let _publication = KEY_CARD_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
-    #[derive(serde::Deserialize)]
-    struct CachedSnap {
-        at: i64,
-        snap: providers::Snapshot,
-    }
     const MAX_STALE_MS: i64 = SNAPSHOT_CACHE_MS;
     let Ok(raw) = std::fs::read_to_string(providers::config_dir().join("last_snapshots.json"))
     else {
@@ -3117,10 +3192,12 @@ fn cached_usage() -> Vec<providers::Snapshot> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let minimax = (map.contains_key("minimax") && !card_is_disabled("minimax", &disabled))
+        .then(providers::minimax::CacheContext::current);
     let mut out: Vec<providers::Snapshot> = map
         .into_iter()
         .filter(|(id, c)| {
-            (family_of(id) == "sub2api" || now_ms - c.at <= MAX_STALE_MS)
+            (family_of(id) == "sub2api" || id == "minimax" || now_ms - c.at <= MAX_STALE_MS)
                 && !card_is_disabled(id, &disabled)
                 && (id != "antigravity"
                     || providers::antigravity::Login::current().matches_cache(stored.get(id)))
@@ -3129,11 +3206,22 @@ fn cached_usage() -> Vec<providers::Snapshot> {
                 && cached_minimax_id_is_configured(id, &configured_minimax)
                 && !swapped.iter().any(|f| f == id)
         })
-        .map(|(_, c)| {
+        .filter_map(|(id, c)| {
+            if id == "minimax" {
+                let context = minimax.as_ref()?;
+                if context.needs_refresh() {
+                    return frozen_minimax(&c, context, now_ms);
+                }
+                if !context.matches_cache(&c.snap) || !(1..=now_ms).contains(&c.at)
+                    || now_ms - c.at > MAX_STALE_MS
+                {
+                    return None;
+                }
+            }
             let mut s = c.snap;
             s.stale = true;
             hydrate_fetch_time(&mut s, c.at);
-            s
+            Some(s)
         })
         .collect();
     fold_moonshot_into_kimi(&mut out);
@@ -3256,7 +3344,7 @@ fn api_key_context_is_dirty(dir: &Path, provider: &str) -> bool {
     }
     {
         let cache = last_ok().lock().unwrap();
-        if snapshot_ids.iter().any(|id| cache.contains_key(id)) {
+        if snapshot_ids.iter().any(|id| cache.get(id).is_some_and(|c| key_owns_snapshot(id, c))) {
             return true;
         }
     }
@@ -3282,7 +3370,7 @@ fn invalidate_api_key_context(dir: &Path, provider: &str) -> Result<(), String> 
     let snapshot_ids = api_key_snapshot_ids(provider);
     let baseline_ids = api_key_baseline_ids(provider);
     let _mutation = KeyCardMutationGuard::begin(snapshot_ids.clone());
-    let snap_err = forget_provider_snapshots_inner(&snapshot_ids, true)
+    let snap_err = forget_provider_snapshots_inner(&snapshot_ids, SnapshotClear::ApiKey)
         .err()
         .map(context_cleanup_error);
     let base_err = providers::forget_credit_baselines_in(dir, &baseline_ids)
@@ -3417,7 +3505,7 @@ fn minimax_key_save(key: String) -> Result<MinimaxKeySave, String> {
     let _mutation = was_fallback.then(|| KeyCardMutationGuard::begin(vec!["minimax".into()]));
     let account = providers::minimax_accounts::add("", key)?;
     if was_fallback {
-        forget_provider_snapshot("minimax")?;
+        forget_provider_snapshots_inner(&["minimax".into()], SnapshotClear::ApiKey)?;
     }
     Ok(MinimaxKeySave::Account { account })
 }
@@ -5379,6 +5467,42 @@ mod tests {
             tmp.dir.join("minimax-plan.json").exists(),
             "re-saving an unchanged key must not drop the remembered tier"
         );
+    }
+
+    #[test]
+    fn clearing_minimax_key_preserves_only_verified_code_readings() {
+        use crate::providers::minimax::{CacheContext, QuotaSource};
+        let tmp = TempConfig::new();
+        let _minimax = SnapCacheGuard::new("minimax");
+        let auth = tmp.dir.join(".minimax/auth/prod/en/mcode-public");
+        std::fs::create_dir_all(&auth).unwrap();
+        let record = "com.minimax.mcode.oauth.prod.en\0account";
+        let data = serde_json::json!({"records": {
+            (record): {"expiresAtMs": 2_000, "accessToken": "synthetic"}
+        }});
+        std::fs::write(auth.join("auth.json"), data.to_string()).unwrap();
+        let later = 2 * SNAPSHOT_CACHE_MS;
+        let expired = CacheContext::from_home(&tmp.dir, later, None);
+        seed_cached_ok("minimax", "MiniMax");
+        let source = crate::providers::key_fingerprint(&format!("en\0{}\0{record}", "0"));
+        last_ok().lock().unwrap().get_mut("minimax").unwrap().snap.minimax_source =
+            Some(QuotaSource::Code(source));
+        let clear_and_restore = || {
+            set_api_key_in(&tmp.dir, "minimax", "").unwrap();
+            let cached = last_ok().lock().unwrap()["minimax"].clone();
+            assert_eq!(super::frozen_minimax(&cached, &expired, later).unwrap().fetched_at, Some(1_000));
+        };
+        clear_and_restore();
+        set_api_key_in(&tmp.dir, "minimax", "synthetic-fallback").unwrap();
+        let before = key_card_snapshot_generations(["minimax".into()]);
+        clear_and_restore();
+        assert_ne!(before, key_card_snapshot_generations(["minimax".into()]));
+        for source in [Some(QuotaSource::Key("key".into())), Some(QuotaSource::Unidentified), None] {
+            seed_cached_ok("minimax", "MiniMax");
+            last_ok().lock().unwrap().get_mut("minimax").unwrap().snap.minimax_source = source;
+            set_api_key_in(&tmp.dir, "minimax", "").unwrap();
+            assert!(!last_ok().lock().unwrap().contains_key("minimax"));
+        }
     }
 
     #[test]

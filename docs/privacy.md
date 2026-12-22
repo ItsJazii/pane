@@ -141,7 +141,10 @@ origins, dashboard URLs and raw responses. See [providers.md](providers.md).
   files so your tools stay signed in — same behavior as the CLIs
   themselves.
 - **Usage snapshots & spend cache**: `%APPDATA%\Pane\` — cached locally so
-  the app opens instantly; never uploaded.
+  the app opens instantly; never uploaded. For MiniMax, a local fingerprint
+  distinguishes the Code login from a fallback key. This lets Pane show
+  the last verified quotas after access expires without copying tokens or
+  keys into the snapshot cache. Pane never renews MiniMax Code credentials.
 - **Spend accounting**: computed by reading the CLIs' local log files on
   your disk — including folders you add under Settings → Codex session
   folders, which Pane only reads. The logs never leave your machine;
