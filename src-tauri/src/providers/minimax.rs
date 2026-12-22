@@ -139,10 +139,70 @@ pub async fn snapshot() -> Snapshot {
     }
 }
 
+/// Bind a successful reading to the source that actually answered, not just
+/// the preferred source. The fallback key may belong to another plan.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum QuotaSource {
+    Code(String),
+    Key(String),
+    Unidentified,
+}
+
+pub(crate) struct CacheContext {
+    code: Option<QuotaSource>,
+    key: Option<QuotaSource>,
+    expired: bool,
+}
+
+impl CacheContext {
+    pub(crate) fn current() -> Self {
+        Self::from_sources(mcode_login(), find_api_key().as_deref())
+    }
+
+    fn from_sources(login: Result<McodeLogin, McodeUnavailable>, key: Option<&str>) -> Self {
+        let (code, expired) = match login {
+            Ok(login) => (Some(login.source), false),
+            Err(McodeUnavailable::NeedsRefresh(source)) => (Some(source), true),
+            Err(McodeUnavailable::Missing) => (None, false),
+        };
+        Self {
+            code,
+            expired,
+            key: key.map(|k| QuotaSource::Key(super::key_fingerprint(k))),
+        }
+    }
+
+    /// A key can also answer when a live Code request fails.
+    pub(crate) fn accepts_result(&self, source: &QuotaSource) -> bool {
+        match source {
+            QuotaSource::Code(_) | QuotaSource::Unidentified => self.code.as_ref() == Some(source),
+            QuotaSource::Key(_) => self.key.as_ref() == Some(source),
+        }
+    }
+
+    pub(crate) fn matches_cache(&self, snap: &Snapshot) -> bool {
+        let expected = if self.expired {
+            self.key.as_ref().or(self.code.as_ref())
+        } else {
+            self.code.as_ref().or(self.key.as_ref())
+        };
+        matches!(expected, Some(QuotaSource::Code(_) | QuotaSource::Key(_)))
+            && snap.minimax_source.as_ref() == expected
+    }
+
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.expired && self.key.is_none()
+    }
+}
+
 async fn fetch() -> Result<Snapshot, String> {
     let key = find_api_key();
     match (mcode_login(), key) {
         (Ok(login), fallback) => match (fetch_via_mcode(&login).await, fallback) {
+            (Ok(mut snap), _) => {
+                snap.minimax_source = Some(login.source);
+                Ok(snap)
+            }
             (Err(e), Some(key)) => {
                 eprintln!("[pane] minimax: mcode login: {e}");
                 fetch_via_key(&key).await
@@ -186,7 +246,9 @@ fn account_snapshot(id: &str, name: &str, fetched: Result<Snapshot, String>) -> 
 async fn fetch_via_key(key: &str) -> Result<Snapshot, String> {
     // When an mcode login was seen before its token lapsed, keep its plan
     // tier on the chip instead of flipping back to "Coding Plan".
-    fetch_with_key(key, remembered_tier().unwrap_or_else(|| KEY_PLAN.into())).await
+    let mut snap = fetch_with_key(key, remembered_tier().unwrap_or_else(|| KEY_PLAN.into())).await?;
+    snap.minimax_source = Some(QuotaSource::Key(super::key_fingerprint(key)));
+    Ok(snap)
 }
 
 async fn fetch_with_key(key: &str, plan: String) -> Result<Snapshot, String> {
@@ -403,12 +465,12 @@ struct McodeLogin {
     access: String,
     region: McodeRegion,
     user_id: String,
+    source: QuotaSource,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum McodeUnavailable {
     Missing,
-    NeedsRefresh,
+    NeedsRefresh(QuotaSource),
 }
 
 impl McodeUnavailable {
@@ -418,7 +480,7 @@ impl McodeUnavailable {
             NAME,
             "Open MiniMax Code (mcode) to refresh its sign-in, or paste a MiniMax key in Settings.",
         );
-        card.login_refresh_needed = self == Self::NeedsRefresh;
+        card.login_refresh_needed = matches!(self, Self::NeedsRefresh(_));
         card
     }
 }
@@ -431,7 +493,7 @@ fn mcode_login() -> Result<McodeLogin, McodeUnavailable> {
 /// Check both regions before reporting a lapsed login: a live CN sign-in
 /// takes precedence over an old Global record.
 fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailable> {
-    let mut reason = McodeUnavailable::Missing;
+    let mut latest_expired = None;
     for region in [McodeRegion::En, McodeRegion::Cn] {
         let auth = home
             .join(".minimax")
@@ -444,14 +506,7 @@ fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailab
             continue;
         };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else { continue };
-        let access = match mcode_access_token(&doc, now_ms) {
-            Ok(access) => access,
-            Err(McodeUnavailable::Missing) => continue,
-            Err(McodeUnavailable::NeedsRefresh) => {
-                reason = McodeUnavailable::NeedsRefresh;
-                continue;
-            }
-        };
+        let Some(record) = mcode_record(&doc, now_ms) else { continue };
         let identity = home
             .join(".minimax")
             .join("cli-auth")
@@ -468,35 +523,60 @@ fn mcode_login_in(home: &Path, now_ms: i64) -> Result<McodeLogin, McodeUnavailab
             })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "0".into());
+        // Neither access nor refresh tokens are part of this identity. The
+        // record name distinguishes logins even if the identity file lags.
+        let named_record = record.name.split_once('\0').is_some_and(|(_, id)| !id.trim().is_empty());
+        let source = if user_id == "0" && !named_record {
+            // A regional placeholder can give a live reading but cannot
+            // establish which account owns it after a restart.
+            QuotaSource::Unidentified
+        } else {
+            QuotaSource::Code(super::key_fingerprint(&format!(
+                "{}\0{}\0{}", region.dir(), user_id, record.name
+            )))
+        };
+        let Some(access) = record.access else {
+            if latest_expired.as_ref().is_none_or(|(at, _)| record.expiry > *at) {
+                latest_expired = Some((record.expiry, source));
+            }
+            continue;
+        };
         return Ok(McodeLogin {
             access: access.to_owned(),
             region,
             user_id,
+            source,
         });
     }
-    Err(reason)
+    Err(match latest_expired {
+        Some((_, source)) => McodeUnavailable::NeedsRefresh(source),
+        None => McodeUnavailable::Missing,
+    })
+}
+
+struct McodeRecord<'a> {
+    name: &'a str,
+    expiry: i64,
+    access: Option<&'a str>,
 }
 
 /// Only a real production record can trigger the refresh notice. Do not
 /// return a token if even the latest usable record has under a minute left.
-fn mcode_access_token(doc: &Value, now_ms: i64) -> Result<&str, McodeUnavailable> {
-    let (expiry, token) = doc
-        .get("records")
-        .and_then(Value::as_object)
-        .ok_or(McodeUnavailable::Missing)?
+fn mcode_record(doc: &Value, now_ms: i64) -> Option<McodeRecord<'_>> {
+    doc.get("records")
+        .and_then(Value::as_object)?
         .iter()
         .filter(|(k, _)| k.starts_with(MCODE_RECORD_PREFIX))
-        .filter_map(|(_, rec)| {
+        .filter_map(|(name, rec)| {
             let expiry = rec.get("expiresAtMs").and_then(Value::as_i64)?;
             let token = rec.get("accessToken").and_then(Value::as_str)?.trim();
-            (expiry > 0 && !token.is_empty()).then_some((expiry, token))
+            (expiry > 0 && !token.is_empty()).then_some(McodeRecord {
+                name,
+                expiry,
+                access: (expiry > now_ms + 60_000).then_some(token),
+            })
         })
-        .max_by_key(|(expiry, _)| *expiry)
-        .ok_or(McodeUnavailable::Missing)?;
-    if expiry <= now_ms + 60_000 {
-        return Err(McodeUnavailable::NeedsRefresh);
-    }
-    Ok(token)
+        .max_by_key(|record| record.expiry)
 }
 
 /// JS encodeURIComponent: every byte except A-Z a-z 0-9 - _ . ! ~ * ' ( )
@@ -1199,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_login_survives_folding_without_staling_an_extra_plan() {
+    fn expired_login_without_history_keeps_extra_plan_live() {
         use crate::providers::{Metric, Snapshot};
 
         let now = 1_800_000_000_000;
@@ -1234,12 +1314,17 @@ mod tests {
         assert_eq!(cards[0].metrics[0].used_percent, Some(6.0));
 
         write_record("cn", now + 3_600_000);
-        let renewed = super::mcode_login_in(&home, now).unwrap();
+        let renewed = super::mcode_login_in(&home, now).ok().unwrap();
         assert_eq!(renewed.region.dir(), "cn");
-        let main = Snapshot::ok(
+        let mut main = Snapshot::ok(
             "minimax", "MiniMax", Some("Build".into()),
             vec![Metric::progress("Weekly", 12.0, None)],
         );
+        main.minimax_source = Some(renewed.source);
+        let unidentified = super::CacheContext::from_sources(
+            super::mcode_login_in(&home, now + 7_200_000), None,
+        );
+        assert!(!unidentified.matches_cache(&main));
         let mut cards = vec![main, extra];
         crate::fold_minimax_accounts_into_main(&mut cards);
         assert!(!cards[0].login_refresh_needed);
@@ -1248,9 +1333,78 @@ mod tests {
     }
 
     #[test]
-    fn mcode_auth_file_usable_and_expired() {
-        use super::McodeUnavailable::{Missing, NeedsRefresh};
+    fn last_code_reading_survives_restart_and_expiry_but_not_a_different_source() {
+        use super::{mcode_login_in, CacheContext, QuotaSource};
+        use crate::providers::{Metric, Snapshot};
+        use crate::{fold_minimax_accounts_into_main, frozen_minimax, CachedSnap};
 
+        let at = 1_800_000_000_000;
+        let later = at + 10 * 86_400_000;
+        let home = std::env::temp_dir().join(format!("pane-mmx-cache-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let auth = home.join(".minimax/auth/prod/en/mcode-public");
+        std::fs::create_dir_all(&auth).unwrap();
+        let write = |account: &str, expiry: i64| {
+            let record = json!({"records": {
+                (format!("com.minimax.mcode.oauth.prod.en\0{account}")):
+                    {"expiresAtMs": expiry, "accessToken": "synthetic"}
+            }});
+            std::fs::write(auth.join("auth.json"), record.to_string()).unwrap();
+        };
+        write("first-account", at + 3_600_000);
+        let login = mcode_login_in(&home, at).ok().unwrap();
+        let mut snap = Snapshot::ok("minimax", "MiniMax", Some("Build".into()), vec![
+            Metric::progress("Weekly", 91.0, None).with_reset(Some(at + 10_000), Some(604_800_000)),
+        ]);
+        snap.minimax_source = Some(login.source);
+        let saved = serde_json::to_string(&CachedSnap { at, snap }).unwrap();
+        assert!(!saved.contains("first-account") && !saved.contains("synthetic"));
+        let mut cached: CachedSnap = serde_json::from_str(&saved).unwrap();
+        let context = || CacheContext::from_sources(mcode_login_in(&home, later), None);
+        let frozen = frozen_minimax(&cached, &context(), later).unwrap();
+        assert!(frozen.stale && frozen.attempt_failed && !frozen.login_refresh_needed);
+        assert_eq!(frozen.fetched_at, Some(at));
+        assert_eq!(frozen.plan.as_deref(), Some("Build"));
+        assert_eq!(frozen.metrics[0].used_percent, Some(91.0));
+        assert_eq!(frozen.metrics[0].last_known_at, Some(at));
+        assert_eq!((frozen.metrics[0].resets_at, frozen.metrics[0].period_ms), (None, None));
+        assert_eq!(cached.snap.metrics[0].resets_at, Some(at + 10_000));
+
+        let mut extra = Snapshot::ok("minimax@x", "MiniMax · Explore", None, vec![
+            Metric::progress("Weekly", 6.0, None).with_reset(Some(later + 60_000), None),
+        ]);
+        extra.fetched_at = Some(later);
+        let mut cards = vec![frozen, extra];
+        fold_minimax_accounts_into_main(&mut cards);
+        let card = &cards[0];
+        assert!(!card.stale && card.minimax_source.is_none());
+        assert_eq!(card.metrics[1].last_known_at, None);
+        assert_eq!(card.metrics[1].resets_at, Some(later + 60_000));
+        let public = crate::httpapi::provider_json(card, "now");
+        assert_eq!(public["stale"], true);
+        assert_eq!(public["lines"][0]["stale"], true);
+        assert_eq!(public["lines"][0]["fetchedAt"], public["fetchedAt"]);
+        assert!(public["lines"][1].get("stale").is_none());
+
+        let fallback = CacheContext::from_sources(mcode_login_in(&home, later), Some("other-plan"));
+        assert!(frozen_minimax(&cached, &fallback, later).is_none());
+        write("first-account", later + 3_600_000);
+        assert!(frozen_minimax(&cached, &context(), later).is_none());
+        write("second-account", at + 3_600_000);
+        assert!(!context().accepts_result(cached.snap.minimax_source.as_ref().unwrap()));
+        assert!(frozen_minimax(&cached, &context(), later).is_none());
+        std::fs::remove_file(auth.join("auth.json")).unwrap();
+        assert!(!context().matches_cache(&cached.snap));
+        write("first-account", at + 3_600_000);
+        cached.snap.minimax_source = Some(QuotaSource::Key("other-plan".into()));
+        assert!(frozen_minimax(&cached, &context(), later).is_none());
+        cached.snap.minimax_source = None; // Before source-bound caching.
+        assert!(frozen_minimax(&cached, &context(), later).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mcode_auth_file_usable_and_expired() {
         let now = 1_800_000_000_000;
         let usable = json!({
             "schemaVersion": 1,
@@ -1264,8 +1418,8 @@ mod tests {
             }
         });
         assert_eq!(
-            super::mcode_access_token(&usable, now).map(|t| t.len()),
-            Ok(60)
+            super::mcode_record(&usable, now).unwrap().access.map(str::len),
+            Some(60)
         );
 
         // Within a minute of expiry is not usable.
@@ -1277,8 +1431,8 @@ mod tests {
                 }
             }
         });
-        assert_eq!(super::mcode_access_token(&dying, now), Err(NeedsRefresh));
-        assert_eq!(super::mcode_access_token(&dying, now + 60_000), Err(NeedsRefresh));
+        assert!(super::mcode_record(&dying, now).unwrap().access.is_none());
+        assert!(super::mcode_record(&dying, now + 60_000).unwrap().access.is_none());
 
         // No prod-prefixed record: unrelated records are never used.
         let other = json!({
@@ -1289,7 +1443,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(super::mcode_access_token(&other, now), Err(Missing));
+        assert!(super::mcode_record(&other, now).is_none());
 
         // An expired prod record must not win over a live one.
         let mixed = json!({
@@ -1305,8 +1459,8 @@ mod tests {
             }
         });
         assert_eq!(
-            super::mcode_access_token(&mixed, now).map(|t| t.len()),
-            Ok(48)
+            super::mcode_record(&mixed, now).unwrap().access.map(str::len),
+            Some(48)
         );
 
         // Two live records: the one with the later expiry wins.
@@ -1323,12 +1477,12 @@ mod tests {
             }
         });
         assert_eq!(
-            super::mcode_access_token(&two, now).map(|t| t.len()),
-            Ok(48)
+            super::mcode_record(&two, now).unwrap().access.map(str::len),
+            Some(48)
         );
 
         // No records at all → nothing.
-        assert_eq!(super::mcode_access_token(&json!({"records": {}}), now), Err(Missing));
+        assert!(super::mcode_record(&json!({"records": {}}), now).is_none());
     }
 
     #[test]

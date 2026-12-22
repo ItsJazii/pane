@@ -385,10 +385,16 @@ the Grok CLI, or only the desktop app, still gets the card.
   `MINIMAX_API_KEY`, or
   `%USERPROFILE%\.minimax\config.yaml` (exactly
   `provider.minimax.options.apiKey` — a same-named key under another
-  provider's section is never used). If the MiniMax Code login expires
-  without a fallback key, Pane shows a reminder alongside any other
-  plans. Open `mcode`, run `/status` inside it, sign in if prompted,
-  then refresh Pane. The other plans keep updating independently.
+  provider's section is never used).
+- **When MiniMax Code access expires:** without a fallback key, Pane keeps
+  the last verified readings for that login, even across restarts. Each
+  affected row shows **Outdated** and the original update time. Pane does
+  not guess a reset, project usage, or send alerts from those readings.
+  Extra plans keep refreshing independently. Once MiniMax Code renews
+  access, the next successful refresh replaces the old values. Sign-out
+  or a different login invalidates the old readings. If Pane can't verify
+  the source (including snapshots from older versions), it waits for a
+  fresh reading instead. Open `mcode` and run `/status` to check the login.
 - **Local spend:** from
   `%USERPROFILE%\.minimax\sqlite.db` (the Agent CLI's per-turn
   token_usage table, frozen July 2026 but still read for its history)

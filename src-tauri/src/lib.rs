@@ -1957,6 +1957,34 @@ fn is_free_plan(plan: &str) -> bool {
     matches!(plan.to_ascii_lowercase().as_str(), "free" | "hobby")
 }
 
+/// Reuse an expired login's last reading without ever writing the restored
+/// copy back. Reset deadlines and pace projections no longer describe it.
+fn frozen_minimax(
+    previous: &CachedSnap,
+    context: &providers::minimax::CacheContext,
+    now: i64,
+) -> Option<providers::Snapshot> {
+    if !context.needs_refresh()
+        || !context.matches_cache(&previous.snap)
+        || previous.snap.status != "ok"
+        || previous.snap.metrics.is_empty()
+        || !(1..=now).contains(&previous.at)
+    {
+        return None;
+    }
+    let mut snap = previous.snap.clone();
+    snap.fetched_at = Some(previous.at);
+    snap.stale = true;
+    snap.attempt_failed = true;
+    snap.login_refresh_needed = false;
+    for metric in &mut snap.metrics {
+        metric.last_known_at = Some(previous.at);
+        metric.resets_at = None;
+        metric.period_ms = None;
+    }
+    Some(snap)
+}
+
 /// One MiniMax card for every plan. Each extra account (`minimax@<id>`,
 /// a saved plan key) keeps its own fetch and cache, but its bars are
 /// shown on the main MiniMax card with the account's name after the row
@@ -1965,6 +1993,14 @@ fn is_free_plan(plan: &str) -> bool {
 /// usage. The main snapshot keeps its plan; without a usable main
 /// snapshot, a fresh `minimax` snapshot has no plan of its own.
 fn fold_minimax_accounts_into_main(all: &mut Vec<providers::Snapshot>) {
+    if let Some(main) = all.iter_mut().find(|s| s.id == "minimax") {
+        main.minimax_source = None;
+        // Alerts already saw the stale main plan. The folded UI labels
+        // these rows individually, not the independently refreshed plans.
+        if main.metrics.iter().any(|m| m.last_known_at.is_some()) {
+            main.stale = false;
+        }
+    }
     let mut accounts = Vec::new();
     let mut i = 0;
     while i < all.len() {
@@ -2647,11 +2683,12 @@ async fn fetch_usage(
     // Transient server errors (a 503, a timeout) shouldn't blank a card the
     // user was just reading: fall back to the last good snapshot, marked
     // stale so the UI can say "Outdated" with the real error on hover. The
-    // cache survives app restarts. Sub2API keeps explicitly stale history
-    // until its credential context changes; other providers keep the
-    // existing one-day limit.
+    // cache survives app restarts. Sub2API and expired MiniMax Code logins
+    // keep explicitly stale history tied to their original source.
     {
         let cache = last_ok();
+        let minimax = all.iter().any(|s| s.id == "minimax")
+            .then(providers::minimax::CacheContext::current);
         // Cache identity stamp (upstream's Phase 1): if a DIFFERENT account
         // signed into a default home since the cache was written, that
         // family's cached last-good snapshot belongs to the old account —
@@ -2749,6 +2786,34 @@ async fn fetch_usage(
                 if is_credential_scoped_card(&s.id) {
                     let current = key_card_snapshot_generations([s.id.clone()]);
                     if expected_key_card_generations.get(&s.id) != current.get(&s.id) {
+                        continue;
+                    }
+                }
+                if let Some(context) = minimax.as_ref().filter(|_| s.id == "minimax") {
+                    // The CLI may have changed accounts while the requests ran.
+                    if s.minimax_source.as_ref().is_some_and(|source| !context.accepts_result(source)) {
+                        *s = providers::Snapshot::error(
+                            "minimax", "MiniMax", "MiniMax login changed during refresh.".into(),
+                        );
+                    }
+                    if map.get("minimax").is_some_and(|old| {
+                        if s.status == "ok" {
+                            old.snap.minimax_source != s.minimax_source
+                        } else {
+                            !context.matches_cache(&old.snap)
+                        }
+                    }) {
+                        map.remove("minimax");
+                        alerts::forget_snapshot("minimax");
+                        fail_state().lock().unwrap().remove("minimax");
+                        dirty = true;
+                    }
+                    if s.status != "ok" && context.needs_refresh() {
+                        if let Some(last) = map.get("minimax")
+                            .and_then(|c| frozen_minimax(c, context, now_ms))
+                        {
+                            *s = last;
+                        }
                         continue;
                     }
                 }
@@ -3052,11 +3117,6 @@ async fn fetch_usage(
 #[tauri::command]
 fn cached_usage() -> Vec<providers::Snapshot> {
     let _publication = KEY_CARD_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
-    #[derive(serde::Deserialize)]
-    struct CachedSnap {
-        at: i64,
-        snap: providers::Snapshot,
-    }
     const MAX_STALE_MS: i64 = SNAPSHOT_CACHE_MS;
     let Ok(raw) = std::fs::read_to_string(providers::config_dir().join("last_snapshots.json"))
     else {
@@ -3117,10 +3177,12 @@ fn cached_usage() -> Vec<providers::Snapshot> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let minimax = (map.contains_key("minimax") && !card_is_disabled("minimax", &disabled))
+        .then(providers::minimax::CacheContext::current);
     let mut out: Vec<providers::Snapshot> = map
         .into_iter()
         .filter(|(id, c)| {
-            (family_of(id) == "sub2api" || now_ms - c.at <= MAX_STALE_MS)
+            (family_of(id) == "sub2api" || id == "minimax" || now_ms - c.at <= MAX_STALE_MS)
                 && !card_is_disabled(id, &disabled)
                 && (id != "antigravity"
                     || providers::antigravity::Login::current().matches_cache(stored.get(id)))
@@ -3129,11 +3191,22 @@ fn cached_usage() -> Vec<providers::Snapshot> {
                 && cached_minimax_id_is_configured(id, &configured_minimax)
                 && !swapped.iter().any(|f| f == id)
         })
-        .map(|(_, c)| {
+        .filter_map(|(id, c)| {
+            if id == "minimax" {
+                let context = minimax.as_ref()?;
+                if context.needs_refresh() {
+                    return frozen_minimax(&c, context, now_ms);
+                }
+                if !context.matches_cache(&c.snap) || !(1..=now_ms).contains(&c.at)
+                    || now_ms - c.at > MAX_STALE_MS
+                {
+                    return None;
+                }
+            }
             let mut s = c.snap;
             s.stale = true;
             hydrate_fetch_time(&mut s, c.at);
-            s
+            Some(s)
         })
         .collect();
     fold_moonshot_into_kimi(&mut out);

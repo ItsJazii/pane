@@ -909,6 +909,13 @@ body.row-dragging #resets-pop {
   cursor: default;
 }
 
+.last-known {
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+  text-align: right;
+  cursor: help;
+}
+
 /* Plain grey text beside the name — no pill — matching the Mac header. */
 .plan {
   font-size: 11px;

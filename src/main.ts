@@ -80,6 +80,7 @@ interface Metric {
   value: string | null;
   resets_at: number | null;
   period_ms: number | null;
+  last_known_at?: number;
   /** Set when resets_at is an expiry — the value is lost, not renewed. */
   expires?: boolean;
 }
@@ -1187,6 +1188,7 @@ function computePace(m: Metric): Pace {
   const used = clampPercent(m.used_percent ?? 0);
   const left = 100 - used;
   const none: Pace = { cls: "", note: "", noteClass: "", title: "", tick: null, flame: false };
+  if (m.last_known_at) return none;
 
   if (left < 0.5) {
     return { cls: "low", note: t("pace.limitReached"), noteClass: "danger", title: t("pace.limitReachedTitle"), tick: null, flame: true };
@@ -1269,6 +1271,18 @@ function parseResetCredits(m: Metric): ResetCredit[] | null {
   } catch {
     return null;
   }
+}
+
+function lastKnownBadge(at: number): string {
+  const date = new Date(at);
+  const stamp = date.toLocaleString(localeTag(), {
+    month: "short", day: "numeric",
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+    hour: "numeric", minute: "2-digit",
+    hour12: config.timeFormat === "12" ? true : config.timeFormat === "24" ? false : undefined,
+  });
+  const hint = t("card.minimaxLastKnown", { when: stamp });
+  return `<span class="last-known" title="${escapeHtml(hint)}"><span class="stale">${escapeHtml(t("card.outdated"))}</span> · ${escapeHtml(stamp)}</span>`;
 }
 
 function renderMetric(m: Metric, providerId: string): string {
@@ -1367,7 +1381,7 @@ function renderMetric(m: Metric, providerId: string): string {
       <div class="metric" data-mkey="${escapeHtml(`${providerId}:${m.label}`)}">
         <div class="metric-head">
           <span class="metric-label">${escapeHtml(displayMetricLabel(m.label))}</span>
-          ${note}
+          ${m.last_known_at ? lastKnownBadge(m.last_known_at) : note}
         </div>
         <div class="bar" title="${escapeHtml(pace.title)}">
           <div class="fill ${pace.cls}" style="width:${used}%"></div>
@@ -1435,6 +1449,7 @@ function renderMetric(m: Metric, providerId: string): string {
   return `
     <div class="metric-text">
       <span>${escapeHtml(displayMetricLabel(m.label))}</span>
+      ${m.last_known_at ? lastKnownBadge(m.last_known_at) : ""}
       <span class="detail">${escapeHtml(displayMetricDetail(m.value ?? ""))}</span>
     </div>`;
 }
@@ -4598,7 +4613,7 @@ async function buildTrayStripEntries(state: TraySyncState): Promise<TrayStripEnt
     let tooltip = `${name}\n${starredMetrics
       .map((metric) =>
         t("tray.left", {
-          label: displayMetricLabel(metric.label),
+          label: (metric.last_known_at ? "⚠ " : "") + displayMetricLabel(metric.label),
           n: remainingPercent(metric),
         }),
       )
