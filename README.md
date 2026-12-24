@@ -268,6 +268,13 @@ whatever the community asks for loudest.
   your browser (not even via DNS rebinding).
 - **Appearance** — System / Light / Dark, compact density, global shortcut
   (e.g. `Ctrl+Shift+U`), optional outbound proxy.
+- **Seasonal themes** — Halloween (Oct 20 – Nov 7) and Christmas
+  (Dec 15 – Jan 2, local time). Christmas follows your appearance:
+  Frosted Pines in dark mode, Holly & Gold in light mode. Use the sidebar
+  tree or Settings → Seasonal themes to switch back. Turn off **Snowfall**
+  separately to keep the decorations. Snow pauses after 45 seconds of
+  inactivity and stays off in hidden windows, widgets and reduced motion.
+  [Preview both Christmas themes](docs/christmas.webp).
 
 ## Privacy & security
 
@@ -317,6 +324,10 @@ Mac, use his app.
 
 Additional thanks:
 
+- Christmas photography adapted from [Magnus Östberg](https://unsplash.com/photos/PXx8cVfk7Hw),
+  [Annie Spratt](https://unsplash.com/photos/VDXtVYJVj7A) and
+  [Clint Patterson](https://unsplash.com/photos/OF-jMfST9UQ) under the
+  [Unsplash License](https://unsplash.com/license).
 - [Tauri](https://tauri.app/) — the app shell that keeps Pane tiny.
 - [prasen.dev](https://www.prasen.dev/) — the original SDF liquid-glass
   lens technique the UI's refraction is ported from.

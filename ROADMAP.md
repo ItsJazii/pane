@@ -2,6 +2,8 @@
 
 **Unreleased:** Pane recovers Codex usage from session logs larger than
 512 MiB and applies long-context pricing to newer Sol and Astra models.
+Christmas follows the light or dark appearance with independently
+switchable snowfall.
 
 **Status (v0.5.10, 2026-12-22): every wave below is shipped.** Pane keeps
 the last verified MiniMax Code quotas visible when access expires and

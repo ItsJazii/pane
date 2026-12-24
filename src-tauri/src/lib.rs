@@ -148,6 +148,7 @@ fn config_with_defaults(mut cfg: Value) -> Value {
     obj.entry("starPromptLastMs").or_insert(json!(0));
     obj.entry("reduceAnimations").or_insert(json!(false));
     obj.entry("seasonalThemes").or_insert(json!(true));
+    obj.entry("snowfall").or_insert(json!(true));
     obj.entry("seasonShown").or_insert(json!(""));
     obj.entry("configRev").or_insert(json!(0));
     obj.entry("appearanceBeforeSeason").or_insert(json!(""));
@@ -324,6 +325,7 @@ const CONFIG_KEYS: &[&str] = &[
     "glassEffects",
     "shortcut",
     "seasonalThemes",
+    "snowfall",
     "seasonShown",
     "configRev",
     "appearanceBeforeSeason",
@@ -692,13 +694,25 @@ fn halloween_window(d: chrono::NaiveDate) -> bool {
     (d.month() == 10 && d.day() >= 20) || (d.month() == 11 && d.day() <= 7)
 }
 
+/// Local calendar dates, including both ends. Christmas spans New Year.
+fn season_window(d: chrono::NaiveDate) -> Option<&'static str> {
+    use chrono::Datelike;
+    if halloween_window(d) {
+        Some("halloween")
+    } else if (d.month() == 12 && d.day() >= 15) || (d.month() == 1 && d.day() <= 2) {
+        Some("christmas")
+    } else {
+        None
+    }
+}
+
 /// The active seasonal theme, if any. `seasonalThemes` defaults on;
 /// an explicit false disables it.
 pub(crate) fn active_season(cfg: &Value, today: chrono::NaiveDate) -> Option<&'static str> {
     if cfg.get("seasonalThemes").and_then(|v| v.as_bool()) == Some(false) {
         return None;
     }
-    halloween_window(today).then_some("halloween")
+    season_window(today)
 }
 
 fn season_now() -> Option<&'static str> {
@@ -708,31 +722,20 @@ fn season_now() -> Option<&'static str> {
     )
 }
 
-#[tauri::command]
-fn active_season_now() -> Option<&'static str> {
-    season_now()
-}
-
-/// Whether the Halloween window is live right now (ignores the user's
-/// seasonalThemes toggle — the sidebar pumpkin button stays visible in the
-/// window so it can be switched back on).
+/// The sidebar toggle stays available during the season even when switched off.
 #[tauri::command]
 fn season_window_now() -> Option<&'static str> {
-    if halloween_window(chrono::Local::now().date_naive()) {
-        Some("halloween")
-    } else {
-        None
-    }
+    season_window(chrono::Local::now().date_naive())
 }
 
-/// Theme ink, pumpkin-orange foreground during Halloween (same outline).
-/// The caller computes the season once per tray apply — season_now()
-/// reloads the config from disk.
-fn tray_ink(halloween: bool) -> TrayInk {
-    let mut ink = tray_ink_for_theme(system_uses_light_theme());
-    if halloween {
-        ink.foreground = [251, 146, 60, 255];
-    }
+fn tray_ink(light: Option<u32>, season: Option<&str>) -> TrayInk {
+    let mut ink = tray_ink_for_theme(light);
+    ink.foreground = match season {
+        Some("halloween") => [251, 146, 60, 255],
+        Some("christmas") if light == Some(1) => [6, 100, 70, 255],
+        Some("christmas") => [114, 230, 176, 255],
+        _ => ink.foreground,
+    };
     ink
 }
 
@@ -784,10 +787,8 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
     )
 }
 
-/// Halloween logo recolor: bluish pixels (hue 180-250, sat > 0.25) become
-/// pumpkin hue 25 at saturation 0.9 and 75% lightness; everything else,
-/// including alpha, is byte-identical.
-fn halloween_recolor(rgba: &[u8]) -> Vec<u8> {
+/// Match the shared-card footer: recolor only the blue in the Pane logo.
+fn seasonal_recolor(rgba: &[u8], hue: f64) -> Vec<u8> {
     let mut out = rgba.to_vec();
     for px in out.chunks_exact_mut(4) {
         if px[3] == 0 {
@@ -795,7 +796,7 @@ fn halloween_recolor(rgba: &[u8]) -> Vec<u8> {
         }
         let (h, s, l) = rgb_to_hsl(px[0], px[1], px[2]);
         if (180.0..=250.0).contains(&h) && s > 0.25 {
-            let (r, g, b) = hsl_to_rgb(25.0, 0.9, l * 0.75);
+            let (r, g, b) = hsl_to_rgb(hue, 0.9, l * 0.75);
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -813,16 +814,21 @@ fn apply_main_tray_projection(
         .ok_or_else(|| "main tray icon is unavailable".to_string())?;
     tray.set_tooltip(Some(&projection.tooltip))
         .map_err(|error| format!("set main tray tooltip: {error}"))?;
-    let halloween = season_now().is_some();
+    let season = season_now();
     match projection.icon_mode {
         tray_projection::MainTrayIconMode::Logo => {
             let default = app
                 .default_window_icon()
                 .ok_or_else(|| "default Pane icon is unavailable".to_string())?;
-            let icon = if halloween {
-                static HW_RGBA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-                let bytes =
-                    HW_RGBA.get_or_init(|| halloween_recolor(default.rgba()));
+            static HALLOWEEN: OnceLock<Vec<u8>> = OnceLock::new();
+            static CHRISTMAS: OnceLock<Vec<u8>> = OnceLock::new();
+            let seasonal = match season {
+                Some("halloween") => Some((&HALLOWEEN, 25.0)),
+                Some("christmas") => Some((&CHRISTMAS, 153.0)),
+                _ => None,
+            };
+            let icon = if let Some((cache, hue)) = seasonal {
+                let bytes = cache.get_or_init(|| seasonal_recolor(default.rgba(), hue));
                 tauri::image::Image::new_owned(bytes.clone(), default.width(), default.height())
             } else {
                 default.clone()
@@ -832,7 +838,10 @@ fn apply_main_tray_projection(
         }
         tray_projection::MainTrayIconMode::Numbers => {
             let icon = tauri::image::Image::new_owned(
-                draw_tray_numbers_with(&projection.remaining_percentages, tray_ink(halloween)),
+                draw_tray_numbers_with(
+                    &projection.remaining_percentages,
+                    tray_ink(system_uses_light_theme(), season),
+                ),
                 32,
                 32,
             );
@@ -1109,7 +1118,7 @@ async fn apply_tray_strip(
                 handle.remove_tray_by_id(&format!("strip-num-{key}"));
             }
 
-            let ink = tray_ink(season_now().is_some());
+            let ink = tray_ink(system_uses_light_theme(), season_now());
             for entry in strip_entry_application_order(&entries, rebuild_order) {
                 let tray_key = strip_tray_key(&entry.id);
                 let logo_id = format!("strip-logo-{tray_key}");
@@ -4051,17 +4060,20 @@ fn set_webview_memory_level(window: &tauri::WebviewWindow, low: bool) {
     });
 }
 
-/// Hide the dashboard without the tray-click reopen dance. Esc on the
-/// dashboard (and the hide half of the tray toggle) both land here so
-/// the webview still drops to the low-memory target.
+/// A native hide need not trigger a WebView blur/visibility event.
+fn popover_hidden(window: &tauri::WebviewWindow) {
+    let _ = window.emit("popover-hidden", ());
+    set_webview_memory_level(window, true);
+}
+
+/// Hide the dashboard without the tray-click reopen dance.
 #[tauri::command]
 fn hide_popover(app: tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
-        set_webview_memory_level(&window, true);
+    if window.is_visible().unwrap_or(false) && window.hide().is_ok() {
+        popover_hidden(&window);
     }
 }
 
@@ -4189,8 +4201,9 @@ fn toggle_popover(app: &tauri::AppHandle, click: tauri::PhysicalPosition<f64>) {
     };
 
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
-        set_webview_memory_level(&window, true);
+        if window.hide().is_ok() {
+            popover_hidden(&window);
+        }
         return;
     }
 
@@ -4336,7 +4349,6 @@ pub fn run() {
             sub2api_update_key,
             sub2api_delete_key,
             get_config,
-            active_season_now,
             season_window_now,
             set_config,
             check_dir,
@@ -4437,7 +4449,7 @@ pub fn run() {
                     if window.hide().is_ok() {
                         LAST_AUTO_HIDE_MS.store(now_ms(), Ordering::Relaxed);
                         if let Some(wv) = window.app_handle().get_webview_window("main") {
-                            set_webview_memory_level(&wv, true);
+                            popover_hidden(&wv);
                         }
                     }
                 }
@@ -5037,6 +5049,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn snowfall_opt_out_survives_restarts_and_season_changes() {
+        let tmp = TempConfig::new();
+        let christmas = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let cfg = set_config_in(&tmp.dir, json!({"seasonalThemes": false})).unwrap();
+        assert_eq!(cfg["snowfall"], true);
+        assert_eq!(super::active_season(&cfg, christmas), None);
+        set_config_in(&tmp.dir, json!({"snowfall": false})).unwrap();
+        let cfg = set_config_in(&tmp.dir, json!({"seasonalThemes": true})).unwrap();
+        assert_eq!(super::active_season(&cfg, christmas), Some("christmas"));
+        let restored = super::config_with_defaults(super::load_config_from(&tmp.dir));
+        assert_eq!(restored["snowfall"], false);
     }
 
     #[test]
@@ -6636,13 +6662,45 @@ mod tests {
     }
 
     #[test]
-    fn halloween_recolor_turns_blues_orange_only() {
-        let out = super::halloween_recolor(&[59, 130, 246, 255]); // #3b82f6
-        let (h, _s, _l) = super::rgb_to_hsl(out[0], out[1], out[2]);
-        assert!((h - 25.0).abs() < 2.0, "hue {h}");
-        // white, yellow (#facc15) and transparent pixels are untouched
-        for px in [[255, 255, 255, 255], [250, 204, 21, 255], [59, 130, 246, 0]] {
-            assert_eq!(super::halloween_recolor(&px).as_slice(), px);
+    fn christmas_crosses_new_year_and_respects_opt_out() {
+        let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let enabled = serde_json::json!({});
+        assert_eq!(super::active_season(&enabled, date(2026, 12, 14)), None);
+        assert_eq!(super::active_season(&enabled, date(2027, 1, 3)), None);
+        for day in [
+            date(2026, 12, 15), date(2026, 12, 25), date(2026, 12, 31),
+            date(2027, 1, 1), date(2027, 1, 2), date(2027, 12, 24),
+        ] {
+            assert_eq!(super::active_season(&enabled, day), Some("christmas"));
+            assert_eq!(super::active_season(&serde_json::json!({"seasonalThemes":false}), day), None);
+            assert_eq!(super::season_window(day), Some("christmas"));
+        }
+    }
+
+    #[test]
+    fn seasonal_tray_keeps_contrast_and_normal_colors_outside_the_window() {
+        for light in [Some(0), Some(1), None] {
+            let base = super::tray_ink_for_theme(light);
+            assert_eq!(super::tray_ink(light, None), base);
+            let festive = super::tray_ink(light, Some("christmas"));
+            assert_eq!(festive.outline, base.outline);
+            assert!(festive.foreground[1] > festive.foreground[0]);
+            assert_ne!(festive, super::tray_ink(light, Some("halloween")));
+        }
+        assert!(super::tray_ink(Some(1), Some("christmas")).foreground[1] < 128);
+        assert!(super::tray_ink(Some(0), Some("christmas")).foreground[1] > 200);
+    }
+
+    #[test]
+    fn seasonal_recolor_changes_only_the_blue_logo_pixels() {
+        for hue in [25.0, 153.0] {
+            let out = super::seasonal_recolor(&[59, 130, 246, 200], hue);
+            let (h, _, _) = super::rgb_to_hsl(out[0], out[1], out[2]);
+            assert!((h - hue).abs() < 2.0, "hue {h}");
+            assert_eq!(out[3], 200);
+            for px in [[255, 255, 255, 255], [250, 204, 21, 255], [59, 130, 246, 0]] {
+                assert_eq!(super::seasonal_recolor(&px, hue).as_slice(), px);
+            }
         }
     }
 }

@@ -100,13 +100,13 @@ fn long_window(
             && matches!((old_reset, new_reset), (Some(o), Some(n)) if n - o >= LONG_WINDOW_MS))
 }
 
-/// Seasonal toast chrome: Halloween prefixes the reset title with a
-/// pumpkin and the warning titles with a ghost, in every locale. The rest
-/// of the toast (body, icon) stays exactly as the OS renders it.
+/// Seasonal prefixes decorate the title only, in every locale.
 pub(crate) fn seasonal_title(title: String, reset: bool, season: Option<&str>) -> String {
     match (season, reset) {
         (Some("halloween"), true) => format!("🎃 {title}"),
         (Some("halloween"), false) => format!("👻 {title}"),
+        (Some("christmas"), true) => format!("\u{2605} {title}"),
+        (Some("christmas"), false) => format!("\u{2744} {title}"),
         _ => title,
     }
 }
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn seasonal_title_prefixes_halloween_only() {
+    fn seasonal_titles_only_for_known_holidays() {
         use super::seasonal_title;
         assert_eq!(
             seasonal_title("Limit reset".into(), true, Some("halloween")),
@@ -669,6 +669,14 @@ mod tests {
         assert_eq!(
             seasonal_title("Will Run Out".into(), false, Some("halloween")),
             "👻 Will Run Out"
+        );
+        assert_eq!(
+            seasonal_title("Limit reset".into(), true, Some("christmas")),
+            "\u{2605} Limit reset"
+        );
+        assert_eq!(
+            seasonal_title("Will Run Out".into(), false, Some("christmas")),
+            "\u{2744} Will Run Out"
         );
         assert_eq!(
             seasonal_title("Will Run Out".into(), false, None),

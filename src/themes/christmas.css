@@ -1,0 +1,253 @@
+/* Only the switch is visible when the season is disabled. */
+#season-btn[data-window="christmas"] svg {
+  display: none;
+}
+
+#season-btn[data-window="christmas"]::before,
+:root[data-season="christmas"] .snap-tree,
+:root[data-season="christmas"] #widget-bar .widget-title::after {
+  content: "";
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  vertical-align: middle;
+  background: url("./christmas-tree.svg?inline") center / contain no-repeat;
+}
+
+#season-btn[data-window="christmas"]::before {
+  width: 19px;
+  height: 19px;
+}
+
+#season-btn[data-window="christmas"][aria-pressed="false"]:not(:hover)::before {
+  filter: saturate(.55);
+  opacity: .78;
+}
+
+:root[data-season="christmas"] {
+  --background: #081934;
+  --foreground: #fcfdff;
+  --card: #122745;
+  --border: #406184;
+  --muted: #c0dcff35;
+  --input: #365172;
+  --accent: #b5d7ff22;
+  --muted-foreground: #c1d4ea;
+  --secondary-foreground: #eaf4ff;
+  --chart-blue: #aae5ff;
+  --snow-meter: #72aaf8;
+  --snow-accent: #dcefff;
+  --snow-gold: #ffdb8c;
+  --snow-panel: linear-gradient(135deg, #132844c2, #0c1d39c9);
+  --snow-hover: linear-gradient(135deg, #193456dc, #0f2443e0);
+  --snow-edge: #c5e5ff36;
+  --snow-shadow: #040f274d;
+  --snow-tabs: #020e244d;
+  --snow-tab-ink: #112443;
+}
+
+:root[data-season="christmas"][data-theme="light"] {
+  --background: #f9f8f3;
+  --foreground: #132e25;
+  --card: #fffefc;
+  --border: #c7cfc8;
+  --muted: #dde7df;
+  --input: #c9d7cf;
+  --accent: #e8f0e9;
+  --muted-foreground: #52675d;
+  --secondary-foreground: #30463c;
+  --chart-blue: #125638;
+  --snow-meter: #247451;
+  --snow-accent: #a82337;
+  --snow-gold: #ad7223;
+  --snow-panel: #fffefbf5;
+  --snow-hover: #fff;
+  --snow-edge: #c9b89b73;
+  --snow-shadow: #664f3210;
+  --snow-tabs: #edece6;
+  --snow-tab-ink: #fff;
+}
+
+/* Paint behind the dashboard, never above it in the scroll flow. */
+:root[data-season="christmas"][data-theme="dark"] body:not(.widget-collapsed) .main-col {
+  background:
+    linear-gradient(#08102a00 18%, #08153154 70%, #0b152974),
+    url("./christmas/pines.webp") center / 100% 100%;
+}
+
+:root[data-season="christmas"][data-theme="light"] body:not(.widget-collapsed) .main-col {
+  background: url("./christmas/holly.webp") center / 100% 100%;
+}
+
+:root[data-season="christmas"] .card-panel {
+  position: relative;
+  background: var(--snow-panel);
+  box-shadow: inset 0 0 0 1px var(--snow-edge), 0 3px 10px var(--snow-shadow);
+}
+
+:root[data-season="christmas"] .provider:hover .card-panel {
+  background: var(--snow-hover);
+  box-shadow: inset 0 0 0 1px var(--snow-edge), 0 4px 12px var(--snow-shadow);
+}
+
+:root[data-season="christmas"] .tabs {
+  background: var(--snow-tabs);
+}
+
+:root[data-season="christmas"] .tab.active {
+  color: var(--snow-tab-ink);
+  background: var(--snow-accent);
+}
+
+:root[data-season="christmas"] body:not(.party) .fill:not(.warn, .low) {
+  background: linear-gradient(90deg, var(--snow-meter), var(--chart-blue));
+}
+
+:root[data-season="christmas"] .trail-tick.active {
+  background: var(--snow-gold);
+}
+
+:root[data-season="christmas"][data-theme="dark"] body:not(.no-glass) #providers .card-panel {
+  backdrop-filter: blur(8px) saturate(1.1);
+}
+
+:root[data-season="christmas"][data-theme="dark"] #providers .provider-head {
+  text-shadow: 0 1px 4px #010920, 0 0 8px #0007;
+}
+
+:root[data-season="christmas"][data-theme="dark"] #providers .provider-head :is(.plan, .info, .share-btn) {
+  color: #e6f1ff;
+}
+
+/* The default drift and sprig are inline so they also render in an
+   exported card. Don't put any decoration over controls or labels. */
+:root[data-season="christmas"][data-theme="dark"] .provider .card-panel::before {
+  content: "";
+  position: absolute;
+  height: 12px;
+  inset: -9px 7px auto;
+  background: url("./christmas/drift0.webp?inline") center / 100% 100% no-repeat;
+  mask-image: linear-gradient(to right, transparent, #000 9%, #000 95%, transparent);
+  pointer-events: none;
+}
+
+:root[data-season="christmas"][data-theme="dark"] #providers .provider:nth-of-type(3n+2) .card-panel::before {
+  background-image: url("./christmas/drift1.webp");
+}
+
+:root[data-season="christmas"][data-theme="dark"] #providers .provider:nth-of-type(3n) .card-panel::before {
+  background-image: url("./christmas/drift2.webp");
+}
+
+:root[data-season="christmas"][data-theme="light"] .provider-name {
+  color: var(--snow-accent);
+}
+
+:root[data-season="christmas"][data-theme="light"] .donut-total {
+  fill: var(--snow-accent);
+}
+
+:root[data-season="christmas"][data-theme="light"] .trend-day:nth-child(5n) .trend-bar {
+  fill: var(--snow-accent);
+}
+
+:root[data-season="christmas"][data-theme="light"] .bar {
+  background: var(--muted);
+}
+
+:root[data-season="christmas"][data-theme="light"] .tick {
+  background: var(--snow-gold);
+  opacity: .96;
+}
+
+/* Constrain the holly to the existing flexible space, even for long
+   account names. Small/minimal cards should never grow for decoration. */
+:root[data-season="christmas"][data-theme="light"]:not([data-minimal="true"])
+  .provider:not(.total-spend) .provider-head .spacer {
+  position: relative;
+}
+
+:root[data-season="christmas"][data-theme="light"]:not([data-minimal="true"])
+  .provider:not(.total-spend) .provider-head .spacer::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: -10px;
+  width: min(100%, 76px);
+  height: 24px;
+  background: url("./christmas/sprig.webp?inline") right bottom / contain no-repeat;
+  pointer-events: none;
+}
+
+:root[data-season="christmas"][data-theme="dark"] body:not(.no-glass) footer {
+  background: #0c213cb8;
+}
+
+:root[data-season="christmas"][data-theme="light"] body:not(.no-glass) footer {
+  background: #fffcf6e0;
+  border-top-color: #8b734737;
+}
+
+:root[data-season="christmas"] #widget-bar .widget-title,
+:root[data-season="christmas"] .snap-brand {
+  color: var(--snow-accent);
+  font-weight: 650;
+}
+
+:root[data-season="christmas"] #widget-bar .widget-title::after {
+  margin-left: 5px;
+  vertical-align: -2px;
+}
+
+/* A felt hat on the sidebar logo, not on any provider's mark. */
+:root[data-season="christmas"] #app-logo {
+  position: relative;
+}
+
+:root[data-season="christmas"] #app-logo::after {
+  content: "";
+  position: absolute;
+  top: -9px;
+  left: -2px;
+  width: 22px;
+  height: 15px;
+  pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 15'%3E%3Cpath fill='%23c62f43' d='M1 9Q9-6 20 5L20 10 15 7 16 13Z'/%3E%3Cpath fill='%23f44e58' d='M3 8Q9-2 17 4Q12 3 9 10Z'/%3E%3Cpath d='M2 9Q9 8 16 13' fill='none' stroke='white' stroke-width='3.6' stroke-linecap='round'/%3E%3Ccircle fill='white' cx='19' cy='10' r='2.7'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* A single gold flash on a long-window reset. Never recolor a warning. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-season="christmas"] body:not(.reduce-anim) .metric.just-reset .fill:not(.warn, .low)::before {
+    content: "";
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--snow-gold);
+    opacity: 0;
+    animation: christmas-reset 1.25s cubic-bezier(.22,.61,.36,1);
+  }
+}
+
+@keyframes christmas-reset {
+  0%, 100% { opacity: 0; }
+  30% { opacity: 1; }
+}
+
+#snowfall-row[hidden] {
+  display: none;
+}
+
+/* Above the glass so falling flakes aren't fed through the liquid lens. */
+#snowfall-layer {
+  position: fixed;
+  inset: 0 0 34px;
+  width: 100%;
+  height: calc(100% - 34px);
+  z-index: 66;
+  pointer-events: none;
+}
+
+body:is(.settings-open, .drawer-open) #snowfall-layer,
+body:has(> :is(#confirm-overlay, #whatsnew-overlay, #star-overlay)) #snowfall-layer {
+  display: none;
+}

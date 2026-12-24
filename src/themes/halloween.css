@@ -636,36 +636,3 @@ body.reduce-anim .metric.just-reset .fill::before {
     display: none !important;
   }
 }
-
-/* -------------------------------------------------------- season toggle */
-/* Pumpkin button in the sidebar, above #theme-btn. Chrome identical to the
-   other sidebar icon buttons (they're de-chromed by an ID list in
-   styles.css; this file owns the whole theme so we restate it here — not
-   season-gated, the button must look right while Halloween is OFF). */
-#season-btn {
-  background: none;
-  border: none;
-  color: var(--muted-foreground);
-  font-size: 16px;
-  cursor: pointer;
-  border-radius: 7px;
-  transition: background 0.15s, color 0.15s;
-}
-#season-btn:hover {
-  background: var(--accent);
-  color: var(--foreground);
-}
-#season-btn:active {
-  transform: scale(0.88);
-}
-#season-btn svg {
-  width: 15px;
-  height: 15px;
-  display: block;
-}
-/* OFF inside the season window: grayscale + dimmed so the toggle reads as
-   "turn it back on". */
-:root:not([data-season="halloween"]) #season-btn svg {
-  filter: grayscale(1);
-  opacity: 0.55;
-}
