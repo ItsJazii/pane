@@ -138,14 +138,18 @@ while that card is switched on (see [MiniMax](#minimax)).
   rollout counts once. Large Codex rollouts are read incrementally,
   including those over 512 MiB. Catching up on several large sessions
   can take multiple refreshes; Pane saves its progress between restarts.
+  If only free Auto-review tokens appeared before upgrading, leave the
+  original logs in place. There is no need to start a new chat or sign
+  in again. The Session and Weekly bars come from OpenAI independently.
   Child sessions (subagent spawns and forks) replay the parent's entire token
   history at spawn — those replayed lines are skipped, so subagent-heavy
   use doesn't inflate spend. Turns that ran on the fast/priority service
   tier (recorded per session in the rollout itself, never inferred from
   `config.toml`) price at each model's Codex priority multiplier, and
-  supported GPT-5 and GPT-6 Sol/Astra requests above 272k prompt tokens
-  use OpenAI's long-context rates for the whole request. Cached input
-  counts toward the threshold; output does not. Auto-review usage
+  supported GPT-5 and GPT-6 requests above 272,000 prompt tokens use
+  OpenAI's long-context rates for the whole request. This includes
+  GPT-6.1/6.2 Sol and GPT-6.2/6.3 Astra. Cached input counts toward the
+  threshold; output does not. Auto-review usage
   keeps the name `codex-auto-review` in the model breakdown; dollars use
   the dated GPT fallback for that day (gpt-5.5 from April 2026 onward).
   Auto-review is counted at $0 from 2026-10-06 for ChatGPT sign-ins

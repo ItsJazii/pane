@@ -1,5 +1,8 @@
 # Roadmap — full Mac parity (and beyond)
 
+**Unreleased:** Pane recovers Codex usage from session logs larger than
+512 MiB and applies long-context pricing to newer Sol and Astra models.
+
 **Status (v0.5.10, 2026-12-22): every wave below is shipped.** Pane keeps
 the last verified MiniMax Code quotas visible when access expires and
 links to the website and GitHub from Settings. Pane has full feature
