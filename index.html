@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <link rel="stylesheet" href="/src/styles.css" />
     <link rel="stylesheet" href="/src/themes/halloween.css" />
+    <link rel="stylesheet" href="/src/themes/christmas.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pane</title>
     <script type="module" src="/src/main.ts" defer></script>
@@ -189,7 +190,10 @@
             <label class="toggle" title="Skip card entrance motion and the day/night wipe. Windows' own 'Animation effects' setting is still respected." data-i18n-title="settings.reduceAnimTip"><input id="reduce-anim" type="checkbox" /> <span data-i18n="settings.reduceAnim">Reduce animations</span></label>
           </div>
           <div class="setting-row">
-            <label class="toggle" title="Halloween look (Oct 20 – Nov 7) and future holiday themes. Turn off to keep the normal look." data-i18n-title="settings.seasonalTip"><input id="seasonal" type="checkbox" /> <span data-i18n="settings.seasonal">Seasonal themes</span></label>
+            <label class="toggle" title="Halloween (Oct 20 – Nov 7) and Christmas (Dec 15 – Jan 2). Turn off to keep the normal look." data-i18n-title="settings.seasonalTip"><input id="seasonal" type="checkbox" /> <span data-i18n="settings.seasonal">Seasonal themes</span></label>
+          </div>
+          <div class="setting-row" id="snowfall-row" hidden>
+            <label class="toggle" data-i18n-title="settings.snowfallTip"><input id="snowfall" type="checkbox" /> <span data-i18n="settings.snowfall">Snowfall</span></label>
           </div>
           <div class="setting-row">
             <label class="toggle"><input id="show-total-spend" type="checkbox" /> <span data-i18n="settings.showSpend">Show Total Spend card</span></label>

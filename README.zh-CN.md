@@ -146,6 +146,8 @@ Pane 是一款轻量的 Tauri v2 应用：Rust 核心负责数据处理，原生
 - **快捷链接**：从卡片打开服务状态页或控制台。设置中的更新日志下方还提供 Pane 官网和 GitHub 仓库的链接。
 - **[本地 HTTP API](docs/local-http-api.md)**：脚本、Rainmeter 小组件或直播叠加层可调用 `GET http://127.0.0.1:6736/v1/usage`。接口格式与 macOS 应用相同，但不发送 CORS 标头，并只接受本机回环 Host，网页无法通过浏览器读取，即使通过 DNS 重绑定也不行。
 - **外观与设置**：系统/浅色/深色主题、紧凑密度、全局快捷键（如 `Ctrl+Shift+U`）及可选的出站代理。
+- **节日主题**：万圣节（10月20日至11月7日）和圣诞节（12月15日至1月2日），以当地时间为准。圣诞主题随外观切换：深色为 Frosted Pines，浅色为 Holly & Gold。点击侧栏圣诞树或在设置中关闭“节日主题”即可恢复普通外观。单独关闭“飘雪效果”可保留装饰。无操作 45 秒后飘雪暂停。窗口隐藏、使用小组件或开启“减少动画”时不显示飘雪。
+  [预览两种圣诞主题](docs/christmas.webp)。
 
 ## 隐私与安全
 
@@ -167,6 +169,7 @@ Pane 的诞生离不开 **[Robin Ebers](https://github.com/robinebers)** 开发�
 
 另外感谢：
 
+- 圣诞主题改编自 [Magnus Östberg](https://unsplash.com/photos/PXx8cVfk7Hw)、[Annie Spratt](https://unsplash.com/photos/VDXtVYJVj7A) 和 [Clint Patterson](https://unsplash.com/photos/OF-jMfST9UQ) 的摄影作品，遵循 [Unsplash 许可协议](https://unsplash.com/license)。
 - [Tauri](https://tauri.app/)：让 Pane 保持轻量的应用框架。
 - [prasen.dev](https://www.prasen.dev/)：界面折射效果移植自其最初设计的 SDF 液态玻璃透镜技术。
 - [LiteLLM](https://github.com/BerriAI/litellm)、[models.dev](https://models.dev/) 和 [OpenRouter](https://openrouter.ai/)：为花费统计提供模型价格目录。

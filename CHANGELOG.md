@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+- **Christmas in Pane (Dec 15 – Jan 2).** Frosted Pines in dark mode
+  and Holly & Gold in light mode keep the usual card layout. Snow falls
+  steadily with occasional flurries while the dashboard is open.
+  Switch off **Snowfall** in Settings to keep the decorations without
+  motion, or use the sidebar tree or **Seasonal themes** to turn off
+  the whole theme. Snow pauses after 45 seconds of inactivity, respects
+  reduced motion and stays off in widgets.
+
 ### Fixed
 - **Codex spend no longer disappears when a session log grows past 512 MiB.**
   Pane restores recorded usage to Today, Yesterday, Last 30 Days, Usage

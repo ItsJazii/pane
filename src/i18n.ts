@@ -43,6 +43,8 @@ const en: Dict = {
   "sidebar.themeToDark": "Switch to dark mode",
   "sidebar.seasonOff": "Turn off Halloween theme",
   "sidebar.seasonOn": "Turn on Halloween theme",
+  "sidebar.christmasOff": "Turn off Christmas theme",
+  "sidebar.christmasOn": "Turn on Christmas theme",
   "sidebar.themeToLight": "Switch to light mode",
   "sidebar.refresh": "Refresh now",
   "sidebar.customize": "Customize",
@@ -125,8 +127,10 @@ const en: Dict = {
   "settings.reduceAnimTip":
     "Skip card entrance motion and the day/night wipe. Windows' own 'Animation effects' setting is still respected.",
   "settings.seasonal": "Seasonal themes",
+  "settings.snowfall": "Snowfall",
+  "settings.snowfallTip": "Show falling snow in the Christmas theme. Turn off to keep the colors and decorations. Reduced motion always takes priority.",
   "settings.seasonalTip":
-    "Halloween look (Oct 20 – Nov 7) and future holiday themes. Turn off to keep the normal look.",
+    "Halloween (Oct 20 – Nov 7) and Christmas (Dec 15 – Jan 2). Turn off to keep the normal look.",
   "settings.showSpend": "Show Total Spend card",
   "settings.shortcut": "Global shortcut",
   "settings.shortcutPh": "e.g. Ctrl+Shift+U",
@@ -493,6 +497,8 @@ const zh: Dict = {
   "sidebar.themeToDark": "切换到深色模式",
   "sidebar.seasonOff": "关闭万圣节主题",
   "sidebar.seasonOn": "开启万圣节主题",
+  "sidebar.christmasOff": "关闭圣诞主题",
+  "sidebar.christmasOn": "开启圣诞主题",
   "sidebar.themeToLight": "切换到浅色模式",
 
   "sidebar.refresh": "立即刷新",
@@ -574,8 +580,10 @@ const zh: Dict = {
   "settings.reduceAnimTip":
     "跳过卡片入场动画和日夜切换过渡。仍会遵守 Windows 自己的“动画效果”设置。",
   "settings.seasonal": "节日主题",
+  "settings.snowfall": "飘雪效果",
+  "settings.snowfallTip": "在圣诞主题中显示飘雪。关闭后保留配色和装饰。开启“减少动画”时不显示飘雪。",
   "settings.seasonalTip":
-    "万圣节外观（10月20日至11月7日）及以后的节日主题。关闭后保持默认外观。",
+    "万圣节（10月20日至11月7日）和圣诞节（12月15日至1月2日）主题。关闭后保持默认外观。",
   "settings.showSpend": "显示总花费卡片",
   "settings.shortcut": "全局快捷键",
   "settings.shortcutPh": "例如 Ctrl+Shift+U",
@@ -901,6 +909,8 @@ const ru: Dict = {
   "sidebar.themeToDark": "Переключить на тёмную тему",
   "sidebar.seasonOff": "Выключить тему Хэллоуина",
   "sidebar.seasonOn": "Включить тему Хэллоуина",
+  "sidebar.christmasOff": "Выключить рождественскую тему",
+  "sidebar.christmasOn": "Включить рождественскую тему",
   "sidebar.themeToLight": "Переключить на светлую тему",
 
   "sidebar.refresh": "Обновить сейчас",
@@ -982,8 +992,10 @@ const ru: Dict = {
   "settings.reduceAnimTip":
     "Пропустить появление карточек и переход день/ночь. Настройка Windows «Эффекты анимации» всё равно учитывается.",
   "settings.seasonal": "Сезонные темы",
+  "settings.snowfall": "Снегопад",
+  "settings.snowfallTip": "Падающий снег в рождественской теме. При отключении цвета и украшения сохранятся. В режиме «Меньше анимации» снег не идёт.",
   "settings.seasonalTip":
-    "Оформление к Хэллоуину (20 октября – 7 ноября) и будущие праздничные темы. Выключите, чтобы оставить обычный вид.",
+    "Хэллоуин (20 октября – 7 ноября) и Рождество (15 декабря – 2 января). Выключите, чтобы оставить обычный вид.",
   "settings.showSpend": "Показывать карточку общих трат",
   "settings.shortcut": "Глобальная горячая клавиша",
   "settings.shortcutPh": "например Ctrl+Shift+U",

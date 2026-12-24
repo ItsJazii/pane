@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { reconcileSub2ApiLayout, sub2ApiLiveLayout, sub2ApiOnDemand, sub2ApiPrimaryMetric, Sub2ApiSnapshotContexts, sub2ApiStatusDetails } from "./sub2api-display";
 import { applyWidgetState, initWidget } from "./widget";
+import { startSnowfall } from "./themes/snowfall";
 import {
   applyStaticI18n,
   displayLinkLabel,
@@ -234,6 +235,7 @@ export interface Config {
   starPromptLastMs: number;
   reduceAnimations: boolean;
   seasonalThemes: boolean;
+  snowfall: boolean;
   seasonShown: string;
   configRev: number;
   appearanceBeforeSeason: string;
@@ -276,6 +278,7 @@ const FRONTEND_CONFIG_KEYS = [
   "starPromptLastMs",
   "reduceAnimations",
   "seasonalThemes",
+  "snowfall",
   "seasonShown",
   "configRev",
   "appearanceBeforeSeason",
@@ -488,6 +491,7 @@ let config: Config = {
   starPromptLastMs: 0,
   reduceAnimations: false,
   seasonalThemes: true,
+  snowfall: true,
   seasonShown: "",
   configRev: 0,
   appearanceBeforeSeason: "",
@@ -2477,12 +2481,13 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
 }
 
-/// Pumpkin-recolored Pane icon for the shared-card footer — the same
-/// halloween_recolor() the Rust tray runs on the window icon. Computed
-/// once; falls back to the normal icon on any failure.
-let paneIconHalloween: string | null = null;
-async function halloweenPaneIcon(): Promise<string | null> {
-  if (paneIconHalloween) return paneIconHalloween;
+/// Match the Rust tray logo. Cache each holiday separately in case Pane
+/// stays open through a change of season.
+const seasonalIcons = new Map<string, string>();
+async function seasonalPaneIcon(season: string): Promise<string> {
+  const cached = seasonalIcons.get(season);
+  if (cached) return cached;
+  const hue = season === "christmas" ? 153 : 25;
   try {
     const img = new Image();
     img.src = paneIcon;
@@ -2497,16 +2502,17 @@ async function halloweenPaneIcon(): Promise<string | null> {
       if (!d.data[i + 3]) continue;
       const [h, sat, l] = rgbToHsl(d.data[i], d.data[i + 1], d.data[i + 2]);
       if (h >= 180 && h <= 250 && sat > 0.25) {
-        const [r, g, b] = hslToRgb(25, 0.9, l * 0.75);
+        const [r, g, b] = hslToRgb(hue, 0.9, l * 0.75);
         d.data[i] = r; d.data[i + 1] = g; d.data[i + 2] = b;
       }
     }
     cx.putImageData(d, 0, 0);
-    paneIconHalloween = cv.toDataURL("image/png");
+    const icon = cv.toDataURL("image/png");
+    seasonalIcons.set(season, icon);
+    return icon;
   } catch {
-    paneIconHalloween = null;
+    return paneIcon;
   }
-  return paneIconHalloween;
 }
 
 async function shareCard(id: string): Promise<void> {
@@ -2591,19 +2597,20 @@ async function shareCard(id: string): Promise<void> {
     // document is the <svg>, so the attributes are mirrored there for the
     // :root[data-…] rules to keep matching.
     const root = document.documentElement;
-    const halloween = root.dataset.season === "halloween";
-    const footIcon = halloween ? ((await halloweenPaneIcon()) ?? paneIcon) : paneIcon;
+    const season = root.dataset.season;
+    const footIcon = season ? await seasonalPaneIcon(season) : paneIcon;
     // "Pane" gets the brand glow only under the season; the wrap happens
     // after escaping, on the standalone word (en/zh/ru taglines all have it).
-    const footTagline = halloween
-      ? escapeHtml(t("share.tagline")).replace(/Pane/, '<span class="snap-brand">Pane</span>')
+    const footTagline = season
+      ? escapeHtml(t("share.tagline")).replace(/\bPane\b/, '<span class="snap-brand">Pane</span>')
       : escapeHtml(t("share.tagline"));
-    const footPumpkin = halloween ? '<span class="snap-pumpkin"></span>' : "";
+    const ornament = season === "christmas" ? "snap-tree" : "snap-pumpkin";
+    const footOrnament = season ? `<span class="${ornament}"></span>` : "";
     const svgMarkup =
       `<svg xmlns="http://www.w3.org/2000/svg" width="${W2 * S}" height="${H2 * S}" ` +
       `viewBox="0 0 ${W2} ${H2}" data-theme="${root.dataset.theme ?? ""}" ` +
       `data-density="${root.dataset.density ?? ""}" ` +
-      `data-season="${root.dataset.season ?? ""}" ` +
+      `data-season="${season ?? ""}" ` +
       `data-minimal="${root.dataset.minimal ?? "false"}">` +
       `<foreignObject width="${W2}" height="${H2}">` +
       `<div xmlns="http://www.w3.org/1999/xhtml" id="snap-root">` +
@@ -2612,7 +2619,7 @@ async function shareCard(id: string): Promise<void> {
       // literal "]]>" inside CSS would end the section early, so split it.
       `<style><![CDATA[${css.split("]]>").join("]]]]><![CDATA[>")}]]></style>` +
       new XMLSerializer().serializeToString(clone) +
-      `<div id="snap-foot"><img src="${footIcon}" alt="" /><span>${footTagline}</span>${footPumpkin}</div>` +
+      `<div id="snap-foot"><img src="${footIcon}" alt="" /><span>${footTagline}</span>${footOrnament}</div>` +
       `</div></foreignObject></svg>`;
 
     const img = new Image();
@@ -2717,7 +2724,7 @@ function reduceMotion(): boolean {
 
 function applyReduceMotion(): void {
   document.body.classList.toggle("reduce-anim", config.reduceAnimations === true);
-  syncBats();
+  syncSeasonalFx();
 }
 
 let lensReady = false;
@@ -2894,16 +2901,13 @@ let batsLayer: HTMLElement | null = null;
 const batTimers: number[] = [];
 let batFlightId = 0;
 
-/// Halloween is Oct 20 - Nov 7 (the backend owns the window so the
-/// tray and the popover always agree). `data-season` on <html> activates
-/// the stylesheet block; the bat layer is injected here and removed when
-/// the season ends or the setting is off.
-/// Applies the season to the DOM: data-season on <html> plus the empty
-/// .bats container — the bats themselves are spawned per flight by the
-/// scheduler below, so nothing animates while nobody can see them.
+/// Rust owns the date windows so the tray, alerts and popover agree.
 function setSeasonDom(season: string | null): void {
+  const root = document.documentElement;
+  if (root.dataset.season !== season) pendingBursts.clear();
+  if (season) root.dataset.season = season;
+  else delete root.dataset.season;
   if (season === "halloween") {
-    document.documentElement.dataset.season = season;
     if (!batsLayer) {
       batsLayer = document.createElement("div");
       batsLayer.className = "bats";
@@ -2911,25 +2915,11 @@ function setSeasonDom(season: string | null): void {
       document.body.appendChild(batsLayer);
     }
   } else {
-    delete document.documentElement.dataset.season;
     stopBats();
     batsLayer?.remove();
     batsLayer = null;
   }
-  syncBats();
-}
-
-/// Bats fly only while someone can actually see them: season on, popover
-/// open (never in widget mode), window visible, motion allowed.
-function batsShouldRun(): boolean {
-  return (
-    document.documentElement.dataset.season === "halloween" &&
-    popoverOpen &&
-    !config.widgetMode &&
-    !document.hidden &&
-    !config.reduceAnimations &&
-    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  syncSeasonalFx();
 }
 
 /// One bat, one flight: it removes itself when the travel animation ends.
@@ -2947,7 +2937,7 @@ function flyBat(n: number): void {
 /// One round per popover open — a flying bat forces a whole-window
 /// repaint every frame, so the flyby plays once and the window goes back
 /// to fully idle until the next open: bat-1 at 0 s, bat-2 at 2 s, the
-/// big near bat at 11 s. batsRoundDone stops syncBats from re-arming on
+/// big near bat at 11 s. batsRoundDone stops syncSeasonalFx from re-arming on
 /// visibilitychange/settings nudges while the popover stays open; it
 /// resets on blur so the next open plays a round again.
 let batsRoundDone = false;
@@ -2965,8 +2955,18 @@ function stopBats(): void {
   batsLayer?.querySelectorAll(".bat").forEach((b) => b.remove());
 }
 
-function syncBats(): void {
-  if (batsShouldRun()) {
+let stopSnowfall: (() => void) | undefined;
+
+function syncSeasonalFx(): void {
+  const season = document.documentElement.dataset.season;
+  const visible = popoverOpen && !config.widgetMode && !document.hidden && !reduceMotion();
+  if (visible && season === "christmas" && config.snowfall !== false) {
+    stopSnowfall ??= startSnowfall();
+  } else {
+    stopSnowfall?.();
+    stopSnowfall = undefined;
+  }
+  if (visible && season === "halloween") {
     if (batTimers.length === 0 && !batsRoundDone) startBats();
   } else {
     stopBats();
@@ -2975,37 +2975,38 @@ function syncBats(): void {
 
 let seasonWiping = false;
 
-/// Sidebar pumpkin toggle: visible only while the Halloween window is
-/// active (it is also how the theme gets turned back on). Tooltip mirrors
-/// the current state.
-async function syncSeasonBtn(): Promise<void> {
+/// Keep the right holiday icon available even when the user opted out.
+function syncSeasonBtn(): void {
   const btn = document.querySelector<HTMLElement>("#season-btn");
-  if (!btn) return;
-  let inWindow = null;
-  try {
-    inWindow = await invoke<string | null>("season_window_now");
-  } catch {
-    inWindow = null;
-  }
-  btn.hidden = inWindow !== "halloween";
+  if (!btn || btn.hidden) return;
   const on = config.seasonalThemes !== false;
-  btn.title = on ? t("sidebar.seasonOff") : t("sidebar.seasonOn");
+  const name = btn.dataset.window === "christmas" ? "christmas" : "season";
+  const label = t(`sidebar.${name}${on ? "Off" : "On"}`);
+  if (btn.dataset.tip) btn.dataset.tip = label;
+  else btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("aria-pressed", String(on));
 }
 
 /// Syncs the popover's look with the active season. When the look is
 /// changing and the window is visible, the new look is revealed by the
-/// day/night-style clip-path circle from the pumpkin button (or an
+/// day/night-style clip-path circle from the seasonal button (or an
 /// explicit origin element); otherwise it switches instantly. While hidden
 /// we keep whatever the user last saw (config.seasonShown) so the next
 /// visible open can play the reveal.
 async function applySeason(opts: { animate?: boolean; origin?: HTMLElement } = {}): Promise<void> {
-  void syncSeasonBtn();
-  let season: string | null = null;
+  let inWindow: string | null;
   try {
-    season = await invoke<string | null>("active_season_now");
+    inWindow = await invoke<string | null>("season_window_now");
   } catch {
-    season = null;
+    return;
   }
+  const btn = document.querySelector<HTMLElement>("#season-btn")!;
+  btn.hidden = inWindow !== "halloween" && inWindow !== "christmas";
+  btn.dataset.window = inWindow ?? "";
+  document.getElementById("snowfall-row")!.hidden = inWindow !== "christmas";
+  syncSeasonBtn();
+  const season = config.seasonalThemes === false ? null : inWindow;
   const target = season ?? "";
   const current = document.documentElement.dataset.season ?? "";
   const visible = popoverOpen || config.widgetMode;
@@ -3044,9 +3045,8 @@ async function applySeason(opts: { animate?: boolean; origin?: HTMLElement } = {
   };
   if (opts.animate && visible && !seasonWiping) {
     seasonWiping = true;
-    const btn = document.querySelector<HTMLElement>("#season-btn");
     const origin =
-      opts.origin ?? (btn && !btn.hidden ? btn : document.getElementById("app-logo")!);
+      opts.origin ?? (!btn.hidden ? btn : document.getElementById("app-logo")!);
     circleReveal(origin, applyWithAppearance, () => {
       seasonWiping = false;
     });
@@ -3056,7 +3056,7 @@ async function applySeason(opts: { animate?: boolean; origin?: HTMLElement } = {
   if (unseen) void patchConfig({ seasonShown: target, appearance, appearanceBeforeSeason });
 }
 
-/// Pumpkin button in the sidebar: same flip as Settings -> Seasonal themes,
+/// Holiday button in the sidebar: same flip as Settings -> Seasonal themes,
 /// with the day/night circle reveal playing from the button.
 function toggleSeason(): void {
   const next = config.seasonalThemes === false;
@@ -4408,12 +4408,12 @@ let resetRetryFor: number | null = null;
 const RESET_LONG_WINDOW_MS = 6 * 24 * 3_600_000;
 
 /// A long-window limit that rolled over while the season is active gets a
-/// one-shot pumpkin burst the next time the popover is open (within 6 h).
+/// one-shot burst the next time the popover is open (within 6 h).
 const pendingBursts = new Map<string, number>();
 const BURST_MAX_AGE_MS = 6 * 3_600_000;
 
 function trackResetBursts(prev: Snapshot[], next: Snapshot[]): void {
-  if (document.documentElement.dataset.season !== "halloween") return;
+  if (!document.documentElement.dataset.season) return;
   const oldById = new Map(prev.map((s) => [s.id, s]));
   for (const s of next) {
     const old = oldById.get(s.id);
@@ -5871,6 +5871,7 @@ function applyLocale(): void {
   config.locale = normalizeLocalePref(config.locale);
   setActiveLocale(resolveLocale(config.locale));
   applyStaticI18n();
+  syncSeasonBtn();
   void applyWidgetState(); // its button hints are stateful, not data-i18n
   for (const manager of siteKeyManagers) manager.render();
   renderMinimaxAccounts();
@@ -6108,6 +6109,13 @@ async function initSettings(): Promise<void> {
   });
   applyReduceMotion();
 
+  const snowfall = document.querySelector<HTMLInputElement>("#snowfall")!;
+  snowfall.checked = config.snowfall !== false;
+  snowfall.addEventListener("change", () => {
+    void patchConfig({ snowfall: snowfall.checked }).catch(() => {});
+    syncSeasonalFx();
+  });
+
   const seasonal = document.querySelector<HTMLInputElement>("#seasonal")!;
   seasonal.checked = config.seasonalThemes !== false;
   seasonal.addEventListener("change", () => {
@@ -6167,7 +6175,7 @@ async function initSettings(): Promise<void> {
   for (const manager of siteKeyManagers) manager.init();
   initMinimaxAccounts();
 
-  initWidget({ getConfig: () => config, patchConfig, brandColor: spendColor, syncSeasonalFx: syncBats });
+  initWidget({ getConfig: () => config, patchConfig, brandColor: spendColor, syncSeasonalFx });
 }
 
 /// Restore every preference to the same defaults a fresh install gets.
@@ -6216,6 +6224,7 @@ async function resetAllSettings(): Promise<void> {
     showTotalSpend: true,
     reduceAnimations: false,
     seasonalThemes: true,
+    snowfall: true,
     seasonShown: "",
     appearanceBeforeSeason: "",
     locale: "auto",
@@ -6265,6 +6274,7 @@ function syncSettingsControls(): void {
   setCheck("#glass", config.glassEffects !== false);
   setCheck("#reduce-anim", config.reduceAnimations === true);
   setCheck("#seasonal", config.seasonalThemes !== false);
+  setCheck("#snowfall", config.snowfall !== false);
   setNum("#shortcut", config.shortcut);
   setCheck("#proxy-enabled", config.proxy?.enabled ?? false);
   setNum("#proxy-url", config.proxy?.url ?? "");
@@ -6282,12 +6292,15 @@ function syncSettingsControls(): void {
 // ---------------------------------------------------------------------------
 
 window.addEventListener("DOMContentLoaded", () => {
-  window.addEventListener("blur", () => {
+  const onPopoverHidden = () => {
     popoverOpen = false;
     batsRoundDone = false;
-    syncBats();
-  });
-  document.addEventListener("visibilitychange", () => syncBats());
+    syncSeasonalFx();
+  };
+  window.addEventListener("blur", onPopoverHidden);
+  void listen("popover-hidden", onPopoverHidden);
+  document.addEventListener("visibilitychange", syncSeasonalFx);
+  window.matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", syncSeasonalFx);
   const appLogo = document.querySelector<HTMLElement>("#app-logo")!;
   appLogo.innerHTML = `<img src="${paneLogo}" alt="Pane" />`;
   // Party mode, the easy way: triple-click the logo. (The Konami code
@@ -6675,7 +6688,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   void listen("popover-shown", () => {
     popoverOpen = true;
-    syncBats();
+    syncSeasonalFx();
     void checkForUpdate(true);
     // popover-shown can fire a frame before paint; the wipe needs the old
     // frame on screen first.
