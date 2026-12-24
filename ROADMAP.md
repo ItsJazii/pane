@@ -1,17 +1,15 @@
 # Roadmap — full Mac parity (and beyond)
 
-**Unreleased:** Pane recovers Codex usage from session logs larger than
-512 MiB and applies long-context pricing to newer Sol and Astra models.
-Christmas follows the light or dark appearance with independently
-switchable snowfall.
+**Status (v0.5.11, 2026-12-24): every wave below is shipped.** Pane
+recovers Codex usage from session logs larger than 512 MiB and applies
+long-context pricing to newer Sol and Astra models. The Christmas theme
+follows the light or dark appearance, with a separate snowfall switch.
 
-**Status (v0.5.10, 2026-12-22): every wave below is shipped.** Pane keeps
-the last verified MiniMax Code quotas visible when access expires and
-links to the website and GitHub from Settings. Pane has full feature
-parity with the macOS original plus 24 providers (Cursor and Grok are now one Grok
+Pane has full feature parity with the macOS original plus 24 providers
+(Cursor and Grok are now one Grok
 card; Droid/Factory with local spend landed; Antigravity gained local
-spend), several MiniMax plans on one card, multi-site One/New API key
-management,
+spend), several MiniMax plans on one card with last-known Code quotas,
+website and GitHub links in Settings, multi-site One/New API key management,
 widget mode (pinned, draggable, collapsible to a cycling see-through
 glass bar), in-card metric-row reordering, Claude Cloud session credits,
 Codex spend from Orca and synced session folders (free Auto-review at $0),
