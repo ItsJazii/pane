@@ -149,6 +149,14 @@ row means some requests couldn't be priced. For OpenCode messages that
 Pane cannot price, Pane keeps OpenCode's recorded cost, even if it's $0,
 without showing a warning for those messages.
 
+**Long Codex sessions.** Quota bars come from OpenAI, while the spend
+rows and daily trend come from local logs. Pane reads logs over 512 MiB
+in stages and resumes after a restart. If you previously saw only free
+Auto-review tokens, allow a few refreshes for the recorded usage to
+return. No new chat or sign-in is needed. For supported Sol and Astra
+models, prompts above 272,000 tokens (including cached input) use
+long-context rates.
+
 **5. Staying local.** All of the above happens on your machine. There is
 no account, and your quotas, spend, and provider data never leave your
 PC. Pane reports two things about itself, both anonymous: the update

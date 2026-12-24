@@ -225,7 +225,10 @@ fn overflow_key(model: &str) -> String {
 
 struct FileEntry {
     mtime: SystemTime,
+    /// Length observed alongside `mtime`, including any unread suffix.
     size: u64,
+    /// End of the validated prefix; only equal to size after a full scan.
+    offset: u64,
     /// Pricing-catalog generation the file was priced under. A catalog
     /// refresh bumps the generation; the entry is then kept only if its
     /// recorded price probes still replay identically (see `PriceProbe`).
@@ -248,6 +251,22 @@ struct FileEntry {
     claude: Option<ClaudeFileState>,
     /// Pi message-id checkpoint. Same replay problem as Claude.
     pi_seen: HashSet<String>,
+}
+
+impl FileEntry {
+    fn complete_for(&self, meta: &fs::Metadata) -> bool {
+        self.offset == self.size && self.size == meta.len() && meta.modified().ok() == Some(self.mtime)
+    }
+
+    /// A sync can replace the entire file without changing the bytes at
+    /// the ends of the parsed region. Only trust an unchanged partial file
+    /// or a real increase over its original length, never just the offset.
+    fn can_resume(&self, meta: &fs::Metadata) -> bool {
+        let len = meta.len();
+        self.offset <= self.size
+            && self.offset < len
+            && (len > self.size || (len == self.size && meta.modified().ok() == Some(self.mtime)))
+    }
 }
 
 /// One pricing question a file's parse asked, together with the answer it
@@ -400,7 +419,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 8; // bump on cache format *or* parser-logic changes
+const PERSIST_VERSION: u32 = 10; // Separate the file length from the backfill offset.
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -421,6 +440,7 @@ struct PersistEntry {
     mtime_secs: u64,
     mtime_nanos: u32,
     size: u64,
+    offset: u64,
     days: Vec<(i32, String, f64, f64)>,
     /// Hourly buckets — (hour index, model key, cost, tokens).
     #[serde(default)]
@@ -502,6 +522,7 @@ fn load_persisted_cache() {
                 FileEntry {
                     mtime,
                     size: e.size,
+                    offset: e.offset,
                     gen,
                     probes: e.probes,
                     data,
@@ -547,6 +568,7 @@ fn save_persisted_cache() {
                 mtime_secs: d.as_secs(),
                 mtime_nanos: d.subsec_nanos(),
                 size: e.size,
+                offset: e.offset,
                 days: e
                     .data
                     .days
@@ -987,15 +1009,21 @@ const MAX_SCAN_DEPTH: usize = 16;
 /// depth cap — not a transient gap, sealing is allowed.
 const MAX_SCAN_DIRS: usize = 20_000;
 
-/// Session logs larger than this are skipped whole, with a diagnostic — a
-/// multi-hundred-MB single "log" is a corrupt or hostile artifact, and
-/// reading it would stall the refresh thread. Deterministic like the scan
-/// bounds — not a transient gap, sealing is allowed.
+/// Most providers skip larger logs. Long-lived Codex rollouts can legitimately
+/// exceed this size: share one bounded backfill budget across those rollouts
+/// per refresh and persist their progress between scans.
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const CODEX_BACKFILL_BYTES: u64 = 2 * MAX_LOG_FILE_BYTES;
+
+fn is_codex_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+}
 
 /// Stored bytes per JSONL line: a longer physical line is skipped and its
-/// remainder read-and-discarded, never kept. Legit Claude/Codex lines
-/// reach ~1 MB, so 4 MiB loses nothing real.
+/// remainder read-and-discarded, never kept. Codex compactions can be
+/// enormous, but the metering events are separate, small records.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// First / last bytes of a cached prefix — a larger rewrite that is
 /// not an append fails this check. Empty (older cache) still tails.
@@ -1058,6 +1086,10 @@ pub(crate) fn spend_cutoff_ms(now: DateTime<Local>) -> i64 {
 }
 
 fn recent_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
+    walk_jsonl(root, out, false);
+}
+
+fn walk_jsonl(root: &Path, out: &mut Vec<PathBuf>, codex: bool) {
     let cutoff = scan_cutoff(Local::now());
     // Canonical paths of link targets already entered. Cycles and aliases can
     // only form through links, so plain directories skip the canonicalize —
@@ -1141,7 +1173,7 @@ fn recent_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
                 {
                     // Target metadata, so a link's own ancient mtime can't
                     // hide a recently written log.
-                    if meta.len() > MAX_LOG_FILE_BYTES {
+                    if meta.len() > MAX_LOG_FILE_BYTES && !(codex && is_codex_rollout(&path)) {
                         oversized_log(&path, meta.len());
                         continue;
                     }
@@ -1156,7 +1188,7 @@ fn recent_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
                         continue;
                     }
                 };
-                if meta.len() > MAX_LOG_FILE_BYTES {
+                if meta.len() > MAX_LOG_FILE_BYTES && !(codex && is_codex_rollout(&path)) {
                     oversized_log(&path, meta.len());
                     continue;
                 }
@@ -1183,27 +1215,25 @@ fn recent_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A later write that only appended bytes. Session logs are JSONL; a
-/// rewrite (shrink or same-size mtime bump) must full-parse. A larger
-/// rewrite that keeps growing past the cached size is caught by the
-/// prefix fingerprint — empty fingerprints (older cache) still tail.
-fn cached_prefix(
-    map: &HashMap<PathBuf, FileEntry>,
+/// Keep the validated checkpoint and its totals together. Callers only
+/// checking whether to warm a parser don't need to clone the whole entry.
+fn cached_prefix<'a>(
+    map: &'a HashMap<PathBuf, FileEntry>,
     path: &Path,
-    size: u64,
+    meta: &fs::Metadata,
     gen: u64,
-) -> Option<(FileData, Vec<PriceProbe>, u64)> {
+) -> Option<&'a FileEntry> {
     let entry = map.get(path)?;
-    if size <= entry.size {
+    if !entry.can_resume(meta) {
         return None;
     }
     if !(entry.gen == gen || probes_still_vouch(&entry.probes, &entry.data)) {
         return None;
     }
-    if !prefix_still_matches(path, entry.size, &entry.prefix_head, &entry.prefix_tail) {
+    if !prefix_still_matches(path, entry.offset, &entry.prefix_head, &entry.prefix_tail) {
         return None;
     }
-    Some((entry.data.clone(), entry.probes.clone(), entry.size))
+    Some(entry)
 }
 
 /// Hostile/corrupt persist blobs must not sit in RAM. Oversized marks
@@ -1245,16 +1275,13 @@ fn cache_unchanged(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let size = meta.len();
     let gen = pricing::generation();
     cache()
         .lock()
         .ok()
         .and_then(|map| {
             map.get(path).map(|e| {
-                e.mtime == mtime
-                    && e.size == size
+                e.complete_for(&meta)
                     && (e.gen == gen || probes_still_vouch(&e.probes, &e.data))
             })
         })
@@ -1269,8 +1296,7 @@ fn will_resume_tail(path: &Path) -> bool {
     cache()
         .lock()
         .ok()
-        .and_then(|map| cached_prefix(&map, path, meta.len(), gen))
-        .is_some()
+        .is_some_and(|map| cached_prefix(&map, path, &meta, gen).is_some())
 }
 
 fn load_grok_models(path: &Path) -> HashMap<i64, String> {
@@ -1285,21 +1311,6 @@ fn store_grok_models(path: &Path, models: HashMap<i64, String>) {
     if let Ok(mut map) = cache().lock() {
         if let Some(e) = map.get_mut(path) {
             e.grok_models = clip_grok_models(models);
-        }
-    }
-}
-
-fn load_codex_ckpt(path: &Path) -> Option<CodexFileState> {
-    cache()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(path).and_then(|e| e.codex.clone()))
-}
-
-fn store_codex_ckpt(path: &Path, st: CodexFileState) {
-    if let Ok(mut map) = cache().lock() {
-        if let Some(e) = map.get_mut(path) {
-            e.codex = Some(st);
         }
     }
 }
@@ -1387,20 +1398,20 @@ fn prefix_still_matches(path: &Path, end: u64, head: &[u8], tail: &[u8]) -> bool
 
 fn remember_file(
     path: &Path,
-    mtime: SystemTime,
-    cached_size: u64,
+    meta: &fs::Metadata,
+    offset: u64,
     gen: u64,
     probes: Vec<PriceProbe>,
     data: FileData,
+    codex: Option<CodexFileState>,
 ) {
-    let (prefix_head, prefix_tail) = read_prefix_marks(path, cached_size);
+    let (prefix_head, prefix_tail) = read_prefix_marks(path, offset);
     if let Ok(mut map) = cache().lock() {
-        let (grok_models, codex, claude, pi_seen) = map
+        let (grok_models, claude, pi_seen) = map
             .get(path)
             .map(|e| {
                 (
                     e.grok_models.clone(),
-                    e.codex.clone(),
                     e.claude.clone(),
                     e.pi_seen.clone(),
                 )
@@ -1409,8 +1420,9 @@ fn remember_file(
         map.insert(
             path.to_path_buf(),
             FileEntry {
-                mtime,
-                size: cached_size,
+                mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                size: meta.len(),
+                offset,
                 gen,
                 probes,
                 data,
@@ -1430,30 +1442,32 @@ fn remember_file(
 /// Growing logs only read the new tail. Stateless parsers (Kimi/Qwen)
 /// skip the 1 MB warmup — that I/O is only for Codex/Claude/Grok/Pi.
 fn file_days(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -> FileData {
-    file_days_inner(path, parse, false)
+    file_days_inner(path, LogParser::Jsonl { parse, warm: false })
 }
 
 /// Same as `file_days`, but replays the last 1 MB of the cached prefix
 /// into a discard `FileData` so the caller's closure keeps Codex totals,
 /// Claude mids, Grok pid→model, and Pi seen ids.
 fn file_days_stateful(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -> FileData {
-    file_days_inner(path, parse, true)
+    file_days_inner(path, LogParser::Jsonl { parse, warm: true })
 }
 
-fn file_days_inner(
-    path: &Path,
-    parse: &mut dyn FnMut(&str, &mut FileData),
-    warm: bool,
-) -> FileData {
+enum LogParser<'a> {
+    Jsonl { parse: &'a mut dyn FnMut(&str, &mut FileData), warm: bool },
+    Codex { budget: &'a mut u64 },
+}
+
+fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     let Ok(meta) = fs::metadata(path) else { return FileData::default() };
-    if meta.len() > MAX_LOG_FILE_BYTES {
+    let large = meta.len() > MAX_LOG_FILE_BYTES;
+    let is_codex = matches!(parser, LogParser::Codex { .. });
+    if large && !(is_codex && is_codex_rollout(path)) {
         // Also gated in recent_jsonl_files; this catches direct-path
         // callers (grok's unified.jsonl). Not touched, so a stale cache
         // entry for it is pruned on the next save.
         oversized_log(path, meta.len());
         return FileData::default();
     }
-    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let size = meta.len();
 
     if let Ok(mut t) = touched().lock() {
@@ -1462,7 +1476,7 @@ fn file_days_inner(
     let gen = pricing::generation();
     if let Ok(mut map) = cache().lock() {
         if let Some(entry) = map.get_mut(path) {
-            if entry.mtime == mtime && entry.size == size {
+            if entry.complete_for(&meta) {
                 if entry.gen == gen {
                     return entry.data.clone();
                 }
@@ -1478,20 +1492,21 @@ fn file_days_inner(
         }
     }
 
-    let resume = cache()
+    // Restore the checkpoint only for the exact prefix we accepted. A
+    // rewrite or a price change must also reset the model and replay gate.
+    let (mut data, start_probes, mut from, mut codex) = cache()
         .lock()
         .ok()
-        .and_then(|map| cached_prefix(&map, path, size, gen));
-
-    let mut data = resume
-        .as_ref()
-        .map(|(d, _, _)| d.clone())
+        .and_then(|map| {
+            let entry = cached_prefix(&map, path, &meta, gen)?;
+            let state = if is_codex { Some(entry.codex.clone()?) } else { None };
+            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state))
+        })
         .unwrap_or_default();
-    let start_probes = resume
-        .as_ref()
-        .map(|(_, p, _)| p.clone())
-        .unwrap_or_default();
-    let mut from = resume.as_ref().map(|(_, _, from)| *from).unwrap_or(0);
+    if large && matches!(&parser, LogParser::Codex { budget } if **budget == 0) {
+        note_scan_gap();
+        return data;
+    }
     PROBES.with(|p| *p.borrow_mut() = Some(start_probes));
     let file = match fs::File::open(path) {
         Ok(f) => f,
@@ -1512,10 +1527,14 @@ fn file_days_inner(
     // half-written line. Back up to the previous newline (64 KB) instead
     // of discarding the whole persist file. Already-aligned offsets
     // cost one byte on this open handle.
-    if from > 0 {
+    if from > 0 && !is_codex {
         from = align_to_line_start(&mut reader, from);
     }
-    if from > 0 && warm {
+    let warmup = match &mut parser {
+        LogParser::Jsonl { parse, warm: true } if from > 0 => Some(&mut **parse),
+        _ => None,
+    };
+    if let Some(parse) = warmup {
         // Replay a bounded window of the cached prefix into a discard
         // FileData so the caller's closure (Codex totals, Claude mids,
         // Grok pid→model, Pi seen ids) is warm before the real tail.
@@ -1556,7 +1575,15 @@ fn file_days_inner(
         note_scan_gap();
         return data;
     }
-    let (read_ok, last_complete) = parse_jsonl_reader(&mut reader, parse, &mut data, from, None);
+    let (read_ok, last_complete) = match parser {
+        LogParser::Jsonl { parse, .. } => parse_jsonl_reader(&mut reader, parse, &mut data, from, None),
+        LogParser::Codex { budget } => {
+            let state = codex.get_or_insert_with(Default::default);
+            let mut ordinary = size;
+            let bytes = if large { budget } else { &mut ordinary };
+            parse_codex_chunk(&mut reader, state, &mut data, from, size, bytes)
+        }
+    };
     let probes = PROBES.with(|p| p.borrow_mut().take()).unwrap_or_default();
     if !read_ok {
         // Prefix `data` is already correct. A full retry would reuse
@@ -1566,7 +1593,7 @@ fn file_days_inner(
         return data;
     }
 
-    remember_file(path, mtime, last_complete, gen, probes, data.clone());
+    remember_file(path, &meta, last_complete, gen, probes, data.clone(), codex);
     data
 }
 
@@ -1678,6 +1705,9 @@ fn parse_jsonl_reader(
                     if buf.ends_with(b"\r") {
                         buf.pop();
                     }
+                } else if stop_before.is_some() {
+                    // The byte budget, not EOF, may have split a record.
+                    return (true, last_complete);
                 } else {
                     // No newline. A closed log may still end on a
                     // complete JSON value — count it and cache through
@@ -1769,11 +1799,11 @@ fn claude_price(model: &str) -> Option<(f64, f64, f64, f64)> {
 
 fn codex_price(model: &str) -> (f64, f64, f64) {
     let m = model.to_lowercase();
-    if m.contains("mini") || m.contains("spark") {
-        (0.25, 2.0, 0.025)
-    } else {
-        // gpt-5 family / codex defaults
-        (1.25, 10.0, 0.125)
+    match m.as_str() {
+        "gpt-6.1-sol" | "gpt-6.2-sol" => (2.0, 10.0, 0.1),
+        "gpt-6.2-astra" | "gpt-6.3-astra" => (8.0, 40.0, 0.4),
+        _ if m.contains("mini") || m.contains("spark") => (0.25, 2.0, 0.025),
+        _ => (1.25, 10.0, 0.125),
     }
 }
 
@@ -2405,6 +2435,9 @@ struct CodexFileState {
     /// from. Absent on older rollouts; those settle by folder login.
     #[serde(default)]
     chatgpt_session: bool,
+    /// A bounded scan stopped inside an already overlong physical record.
+    #[serde(default)]
+    discard_to_newline: bool,
 }
 
 /// Date-stamped snapshots ("gpt-5.6-sol-2026-06-01" / "-20260601") map to
@@ -2451,6 +2484,8 @@ fn codex_long_context(dated: &str) -> Option<(f64, f64, f64)> {
         "gpt-5.6-terra" => Some((4.0, 18.0, 0.4)),
         "gpt-5.6-luna" => Some((0.4, 1.8, 0.04)),
         "gpt-6-astra" => Some((20.0, 75.0, 2.0)),
+        "gpt-6.1-sol" | "gpt-6.2-sol" => Some((4.0, 15.0, 0.2)),
+        "gpt-6.2-astra" | "gpt-6.3-astra" => Some((16.0, 60.0, 0.8)),
         _ => None,
     }
 }
@@ -2620,7 +2655,7 @@ fn codex_line(st: &mut CodexFileState, line: &str, data: &mut FileData) {
             // The static gpt-5 table only for recognizably Codex-family
             // models; anything else is excluded.
             if lower.contains("gpt") || lower.contains("codex") {
-                let (i, o, cr) = codex_price(&rate_model);
+                let (i, o, cr) = codex_price(&dated);
                 Some(pricing::Price::flat(i, o, cr, i))
             } else {
                 None
@@ -2631,7 +2666,7 @@ fn codex_line(st: &mut CodexFileState, line: &str, data: &mut FileData) {
         return;
     };
     let mut threshold = 200_000.0;
-    if let Some((i, o, cr)) = codex_long_context(&dated) {
+    if let Some((i, o, cr)) = p.codex_272k.or_else(|| codex_long_context(&dated)) {
         p.input_200k = Some(i);
         p.output_200k = Some(o);
         p.cache_read_200k = Some(cr);
@@ -2766,13 +2801,13 @@ fn codex_session_files(home: &Path) -> Vec<PathBuf> {
     let sessions_root = home.join("sessions");
     let archived_root = home.join("archived_sessions");
     let mut files = Vec::new();
-    recent_jsonl_files(&sessions_root, &mut files);
+    walk_jsonl(&sessions_root, &mut files, true);
     let live_rel: HashSet<PathBuf> = files
         .iter()
         .filter_map(|f| f.strip_prefix(&sessions_root).ok().map(Path::to_path_buf))
         .collect();
     let mut archived = Vec::new();
-    recent_jsonl_files(&archived_root, &mut archived);
+    walk_jsonl(&archived_root, &mut archived, true);
     files.extend(archived.into_iter().filter(|f| {
         f.strip_prefix(&archived_root)
             .map(|rel| !live_rel.contains(rel))
@@ -2781,32 +2816,60 @@ fn codex_session_files(home: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// A short split record is retried from its start. For an overlong record
+/// we must make forward progress even when it spans several budgets, and
+/// never interpret its suffix (even valid JSON) as a new record.
+fn parse_codex_chunk(
+    reader: &mut impl BufRead,
+    state: &mut CodexFileState,
+    data: &mut FileData,
+    from: u64,
+    size: u64,
+    budget: &mut u64,
+) -> (bool, u64) {
+    let end = from + (*budget).min(size - from);
+    let mut limited = reader.take(end - from);
+    let mut pos = from;
+    if state.discard_to_newline {
+        let Ok((n, found)) = skip_line_rest(&mut limited) else {
+            *budget -= end - limited.limit() - from;
+            return (false, from);
+        };
+        pos += n;
+        state.discard_to_newline = !found;
+    }
+    let (ok, complete) = parse_jsonl_reader(
+        &mut limited,
+        &mut |line, data| codex_line(state, line, data),
+        data,
+        pos,
+        (end < size).then_some(end),
+    );
+    let consumed = end - limited.limit();
+    *budget -= consumed - from;
+    if consumed < end {
+        // The file shrank while open. Don't pair an old prefix with a
+        // checkpoint/fingerprint from the replacement.
+        return (false, from);
+    }
+    if end < size {
+        note_scan_gap();
+    }
+    if consumed - complete > MAX_LINE_BYTES as u64 {
+        state.discard_to_newline = true;
+        return (ok, consumed);
+    }
+    (ok, complete)
+}
+
 /// `api_key_roots` are the source dirs signed in with a raw API key:
 /// auto-review events that carry no ChatGPT-login evidence settle by the
 /// folder they were read from — priced there, free elsewhere.
-fn codex_scan_files(files: &[PathBuf], api_key_roots: &[PathBuf]) -> FileData {
+fn codex_scan_files_bounded(files: &[PathBuf], api_key_roots: &[PathBuf], budget: &mut u64) -> FileData {
     let mut all = FileData::default();
     for file in files {
         let chatgpt = !api_key_roots.iter().any(|r| file.starts_with(r));
-        let data = if cache_unchanged(file) {
-            file_days(file, &mut |_, _| {})
-        } else {
-            let tail = will_resume_tail(file);
-            let ckpt = if tail { load_codex_ckpt(file) } else { None };
-            let mut state = ckpt.clone().unwrap_or_default();
-            let data = if tail && ckpt.is_some() {
-                file_days(file, &mut |line, data| codex_line(&mut state, line, data))
-            } else if tail {
-                file_days_stateful(file, &mut |line, data| {
-                    codex_line(&mut state, line, data)
-                })
-            } else {
-                file_days(file, &mut |line, data| codex_line(&mut state, line, data))
-            };
-            store_codex_ckpt(file, state);
-            data
-        };
-        let mut data = data;
+        let mut data = file_days_inner(file, LogParser::Codex { budget });
         settle_auto_review(&mut data, chatgpt);
         merge_data(&mut all, data);
     }
@@ -2870,12 +2933,8 @@ impl CodexSource {
             CodexSource::Home(home) => codex_session_files(home),
             CodexSource::SessionsTree(dir) => {
                 let mut out = Vec::new();
-                recent_jsonl_files(dir, &mut out);
-                out.retain(|f| {
-                    f.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("rollout-"))
-                });
+                walk_jsonl(dir, &mut out, true);
+                out.retain(|f| is_codex_rollout(f));
                 out
             }
         }
@@ -3102,8 +3161,9 @@ fn codex(mut extra: FileData) -> (ProviderSpend, Vec<ProviderSpend>) {
         }
     }
     let per_card = codex_files_plan(cards.len(), homes);
+    let mut budget = CODEX_BACKFILL_BYTES;
     for (i, (id, name)) in cards.iter().enumerate() {
-        let mut data = codex_scan_files(&per_card[i], &api_key_roots);
+        let mut data = codex_scan_files_bounded(&per_card[i], &api_key_roots, &mut budget);
         if i == 0 {
             // Pi sessions that drove a Codex account (from the pi scan).
             merge_data(&mut data, std::mem::take(&mut extra));
@@ -4562,6 +4622,7 @@ mod tests {
                 mtime_secs: 1_784_600_000,
                 mtime_nanos: 123_456_700, // NTFS 100ns precision must survive
                 size: 4096,
+                offset: 3072,
                 days: vec![(739_000, "claude-fable-5".into(), 1.25, 40_000.0)],
                 hours: vec![(495_123, "claude-fable-5".into(), 0.75, 24_000.0)],
                 unpriced: vec![("mystery-model".into(), 3)],
@@ -4591,6 +4652,7 @@ mod tests {
         assert_eq!(back.corrections, doc.corrections);
         let (a, b) = (&back.entries[0], &doc.entries[0]);
         assert_eq!(a.path, b.path);
+        assert_eq!(a.offset, b.offset);
         assert_eq!((a.mtime_secs, a.mtime_nanos, a.size), (b.mtime_secs, b.mtime_nanos, b.size));
         assert_eq!(a.days, b.days);
         assert_eq!(a.hours, b.hours);
@@ -4884,7 +4946,7 @@ mod tests {
         fs::write(&path, format!("{first_line}\n{}", &second_line[..12])).unwrap();
         let first = file_days(&path, &mut |line, data| kimi_line(line, data));
         assert!((tokens_sum(&first) - 1_000.0).abs() < 0.001);
-        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.size).unwrap_or(0);
+        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.offset).unwrap_or(0);
         assert_eq!(cached_size, first_line.len() as u64 + 1);
 
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -4928,7 +4990,7 @@ mod tests {
             "closed file without a trailing newline must still count, got {}",
             tokens_sum(&first)
         );
-        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.size).unwrap_or(0);
+        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.offset).unwrap_or(0);
         assert_eq!(cached_size, first_line.len() as u64 + 1 + second_line.len() as u64);
 
         let again = file_days(&path, &mut |line, data| kimi_line(line, data));
@@ -5020,7 +5082,7 @@ mod tests {
         let incomplete_len = fs::metadata(&path).unwrap().len();
         if let Ok(mut map) = cache().lock() {
             if let Some(e) = map.get_mut(&path) {
-                e.size = incomplete_len;
+                e.offset = incomplete_len;
                 e.prefix_head.clear();
                 e.prefix_tail.clear();
             }
@@ -5182,6 +5244,127 @@ mod tests {
         assert!(!cached, "oversize log must not become a cache entry");
     }
 
+    #[test]
+    fn codex_rollout_crossing_file_cap_keeps_its_prefix_and_reads_appends_once() {
+        use std::io::Write;
+
+        let home = orca_test_root("large-append");
+        let path = write_rollout(&home, "rollout-large.jsonl", 1);
+        let files = std::slice::from_ref(&path);
+        assert_eq!(tokens_sum(&codex_scan_files(files, &[])), 1_100.0);
+
+        // Extend past the production cap without reading or writing 512 MiB.
+        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let next = token_count_line("2026-08-18T10:00:02Z", None, (3_000.0, 300.0));
+        let tail = format!("\n{next}\n");
+        f.write_all(tail.as_bytes()).unwrap();
+        let end = f.metadata().unwrap().len();
+        f.set_len(MAX_LOG_FILE_BYTES + 1).unwrap();
+        assert_eq!(codex_session_files(&home), files);
+        assert_eq!(CodexSource::SessionsTree(home.clone()).files(), files);
+        let mut ordinary = Vec::new();
+        recent_jsonl_files(&home, &mut ordinary);
+        assert!(ordinary.is_empty());
+        let mut budget = tail.len() as u64;
+        let grown = codex_scan_files_bounded(files, &[], &mut budget);
+        assert_eq!(budget, 0);
+        assert_eq!(tokens_sum(&grown), 3_300.0);
+        assert_eq!(cache().lock().unwrap()[&path].offset, end);
+        assert_eq!(tokens_sum(&codex_scan_files_bounded(files, &[], &mut budget)), 3_300.0);
+
+        f.set_len(end).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        writeln!(f, "{next}").unwrap(); // a replay of the last snapshot
+        writeln!(f, "{}", token_count_line("2026-08-18T10:00:03Z", None, (4_000.0, 400.0))).unwrap();
+        drop(f);
+        let result = codex_scan_files(files, &[]);
+        assert_eq!(tokens_sum(&result), 4_400.0);
+        assert_eq!(result.days.len(), 1);
+        assert_eq!(tokens_sum(&codex_scan_files(files, &[])), 4_400.0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_backfill_restarts_on_replacement_even_with_matching_prefix_marks() {
+        let home = orca_test_root("backfill-replacement");
+        let path = write_rollout(&home, "rollout-synced.jsonl", 0);
+        let files = std::slice::from_ref(&path);
+        let turn = fs::read_to_string(&path).unwrap();
+        let prefix = |input| {
+            let line = token_count_line("2026-08-18T10:00:01Z", None, (input, 100.0));
+            format!("{turn}\n{line}\n{}\n", " ".repeat(PREFIX_TAIL))
+        };
+        let offset = prefix(1_000.0).len() as u64;
+        let write = |tokens, size, mtime| {
+            let text = prefix(tokens);
+            assert_eq!(text.len() as u64, offset);
+            fs::write(&path, text).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(size).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let scan = || {
+            let mut budget = offset;
+            tokens_sum(&codex_scan_files_bounded(files, &[], &mut budget))
+        };
+        let start = SystemTime::now() - Duration::from_secs(60);
+        let later = start + Duration::from_secs(30);
+        let size = MAX_LOG_FILE_BYTES + 2;
+        write(1_000.0, size, start);
+        assert_eq!(scan(), 1_100.0);
+        let marks = read_prefix_marks(&path, offset);
+        assert!(will_resume_tail(&path));
+        write(2_000.0, size, later);
+        assert_eq!(read_prefix_marks(&path, offset), marks);
+        assert_eq!(scan(), 2_100.0, "same-size replacement with a new mtime");
+        write(3_000.0, size - 1, later);
+        assert_eq!(scan(), 3_100.0, "shrink still longer than the checkpoint");
+        write(4_000.0, offset, later);
+        assert!(!cache_unchanged(&path), "shrink to the exact checkpoint");
+        assert_eq!(scan(), 4_100.0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_backfill_resumes_split_records_and_discards_giant_line_across_restarts() {
+        let turn = json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol"}}).to_string();
+        let one = token_count_line("2026-12-23T17:00:00Z", Some((100.0, 10.0)), (8_100.0, 10.0));
+        let fake = token_count_line("2026-12-23T17:01:00Z", None, (99_000.0, 20.0));
+        let two = token_count_line("2026-12-23T17:02:00Z", None, (8_300.0, 20.0));
+        let prefix = format!("{turn}\n{one}\n");
+        let huge = "x".repeat(MAX_LINE_BYTES + 50);
+        let log = format!("{prefix}{huge}{fake}\n{one}\n{two}");
+        let mut state = CodexFileState::default();
+        let mut data = FileData::default();
+        let mut from = 0;
+        for limit in [
+            prefix.len() - 1, // valid JSON but no newline at the budget boundary
+            prefix.len() + MAX_LINE_BYTES + 1,
+            prefix.len() + huge.len(), // the next bytes look like a token event
+            log.len() - 5,
+            log.len(),
+        ] {
+            let mut remaining = limit as u64 - from;
+            let mut bytes = &log.as_bytes()[from as usize..];
+            let (ok, end) = parse_codex_chunk(
+                &mut bytes, &mut state, &mut data, from, log.len() as u64, &mut remaining,
+            );
+            assert!(ok);
+            assert_eq!(remaining, 0);
+            if limit < prefix.len() {
+                assert_eq!(tokens_sum(&data), 0.0);
+            } else if limit < log.len() {
+                assert_eq!(tokens_sum(&data), 110.0);
+            }
+            from = end;
+            state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        }
+        assert_eq!(from, log.len() as u64);
+        assert_eq!(tokens_sum(&data), 320.0);
+        assert!(data.days.keys().all(|(_, model)| model == "gpt-6.1-sol"));
+    }
+
     /// A model string longer than MAX_MODEL_KEY can't key the maps (or the
     /// persisted cache): it folds into the fixed overflow bucket while its
     /// dollars and tokens still count.
@@ -5316,6 +5499,11 @@ mod tests {
             codex_line(&mut st, line, &mut data);
         }
         data
+    }
+
+    fn codex_scan_files(files: &[PathBuf], api_key_roots: &[PathBuf]) -> FileData {
+        let mut budget = CODEX_BACKFILL_BYTES;
+        codex_scan_files_bounded(files, api_key_roots, &mut budget)
     }
 
     fn token_count_line(ts: &str, last: Option<(f64, f64)>, total: (f64, f64)) -> String {
@@ -6141,6 +6329,34 @@ mod tests {
         assert_eq!(codex_priority_multiplier("gpt-5.4", "gpt-5.4"), 2.0);
     }
 
+    #[test]
+    fn codex_sol_astra_tiers_include_cached_prompt_but_not_output() {
+        for (model, rates) in [
+            ("gpt-6.1-sol", (4.0, 15.0, 0.2)),
+            ("gpt-6.2-sol", (4.0, 15.0, 0.2)),
+            ("gpt-6.2-astra", (16.0, 60.0, 0.8)),
+            ("gpt-6.3-astra", (16.0, 60.0, 0.8)),
+        ] {
+            assert_eq!(codex_long_context(model), Some(rates));
+        }
+        let model = "gpt-pane-test-tier";
+        let mut p = pricing::Price::flat(2.0, 10.0, 0.1, 2.5);
+        p.codex_272k = Some((4.0, 15.0, 0.2));
+        pricing::seed_price_for_test(model, p);
+        for (input, expected) in [
+            (272_000, 2_000.0 * 2.0 + 270_000.0 * 0.1 + 500.0 * 10.0),
+            (272_001, 2_001.0 * 4.0 + 270_000.0 * 0.2 + 500.0 * 15.0),
+        ] {
+            let line = json!({"timestamp":"2026-12-23T19:00:00Z", "type":"event_msg",
+                "payload":{"type":"token_count","model":model,"info":{"last_token_usage":{
+                    "input_tokens":input,"cached_input_tokens":270000,"output_tokens":500
+                }}}}).to_string();
+            let result = codex_run(&[line]);
+            assert_eq!(tokens_sum(&result), f64::from(input + 500));
+            assert!((cost_sum(&result) - expected / 1e6).abs() < 1e-9, "{input}: {}", cost_sum(&result));
+        }
+    }
+
     fn dated_astra_session(model: &str, input: f64, output: f64, fast: bool) -> FileData {
         let mut lines = vec![
             json!({"timestamp": "2026-09-01T10:00:00Z", "type": "turn_context",
@@ -6575,6 +6791,39 @@ mod tests {
         assert_eq!(tokens_sum(&all), 3_300.0);
         assert!(all.days.keys().any(|(_, m)| m == "gpt-5.6-sol"));
         assert!(all.days.keys().any(|(_, m)| m == "kimi-oauth/k3"));
+    }
+
+    /// Opt-in read-only check of real ChatGPT rollouts. No provider calls
+    /// or writes to Pane's production cache. Only report aggregated usage.
+    #[test]
+    #[ignore]
+    fn codex_live_backfill() {
+        let home = providers::codex::default_home();
+        let plan = codex_files_plan(1, vec![(0, CodexSource::Home(home))]);
+        let files = &plan[0];
+        let mut previous = None;
+        for _ in 0..2 {
+            let unchanged = files.iter().all(|f| cache_unchanged(f));
+            let started = std::time::Instant::now();
+            let mut budget = CODEX_BACKFILL_BYTES;
+            let data = codex_scan_files_bounded(files, &[], &mut budget);
+            let sp = build_spend("codex", "Codex", data);
+            let totals = [sp.today.tokens, sp.yesterday.tokens, sp.last30.tokens];
+            println!(
+                "{} files, {} large-log bytes in {:?}: today ${:.2}/{:.0}, yesterday ${:.2}/{:.0}, 30d ${:.2}/{:.0}",
+                files.len(), CODEX_BACKFILL_BYTES - budget, started.elapsed(), sp.today.cost,
+                totals[0], sp.yesterday.cost, totals[1], sp.last30.cost, totals[2],
+            );
+            assert_eq!(sp.trend[TREND_DAYS - 1], totals[0]);
+            assert_eq!(sp.trend[TREND_DAYS - 2], totals[1]);
+            if let Some(old) = previous {
+                if unchanged && files.iter().all(|f| cache_unchanged(f)) {
+                    assert_eq!(budget, CODEX_BACKFILL_BYTES);
+                    assert_eq!(old, totals);
+                }
+            }
+            previous = Some(totals);
+        }
     }
 
     /// Live diagnostic (ignored): what each spend source produced from

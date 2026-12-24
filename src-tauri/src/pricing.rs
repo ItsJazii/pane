@@ -38,6 +38,10 @@ pub struct Price {
     /// twice the (tier-selected) input rate.
     pub cache_write_1h: Option<f64>,
     pub cache_write_1h_200k: Option<f64>,
+    /// Codex prompt tier (input, output, cache read). Keep it distinct
+    /// from the 200k tier used by other providers and in price probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_272k: Option<(f64, f64, f64)>,
 }
 
 impl Price {
@@ -55,6 +59,7 @@ impl Price {
             cache_write_200k: None,
             cache_write_1h: None,
             cache_write_1h_200k: None,
+            codex_272k: None,
         }
     }
 }
@@ -612,7 +617,13 @@ pub fn generation() -> u64 {
 /// fingerprinted below — an app update that reprices the same files would
 /// otherwise leave history at the old dollars until upstream happens to
 /// rewrite a catalog.
-const CORRECTIONS_REV: u32 = 32; // 19: Antigravity `-trial` ids (gemini-4-argon-trial) price like the base card; 20: Argon post-intro list card enforced over catalogs; 21: Claude Code deepseek-flash / V4.1 Flash priced on AIHubMix's card; 22: `deepseek/` spellings take the baked official card over models.dev's same-prefix reseller ids; 23: AIHubMix MiniMax M3.1 Flash card; 24: Moonshot Kimi K3.1 Pro + Highspeed cards; 25: Claude Fable/Mythos 5.2 card + 2× fast mode; 26: AIHubMix Tencent Hy4 card (Claude Code `hy4` rows); 27: Gemini 4 Carbon dated card, Devin Argon at Google's price, OpenRouter source, Pane-owned feed + dated_pricing; 28: AIHubMix Coding Qwen4 Max Preview card; 29: Claude rows with an unpriceable logged model fall back to requestedModel; 30: AIHubMix's own catalog prices gateway-billed rows nothing else knows; 31: qwen4-max-preview / qwen4.0-max-preview estimate card; 32: SWE-2 free card, SWE-2 Max Lightning promo card
+// 19: Antigravity trial ids; 20: Argon post-intro list card; 21: Claude Code DeepSeek
+// on AIHubMix; 22: DeepSeek vendor cards; 23: MiniMax M3.1 Flash; 24: Kimi K3.1 Pro
+// + Highspeed; 25: Fable/Mythos 5.2; 26: Hy4; 27: Gemini 4 Carbon, Devin Argon,
+// OpenRouter, Pane feed and dated pricing; 28: Coding Qwen4 Max Preview;
+// 29: Claude requestedModel fallback; 30: AIHubMix catalog; 31: Qwen4 Max Preview
+// estimate; 32: SWE-2 free card and SWE-2 Max Lightning promo.
+const CORRECTIONS_REV: u32 = 33; // Codex Sol/Astra 272k prompt tiers
 
 
 /// The corrections revision on its own — the spend cache treats a changed
@@ -892,6 +903,14 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
             continue;
         };
         let per_m = |key: &str| per_tok(key).map(|v| v * 1e6);
+        let codex_272k = match (
+            per_m("input_cost_per_token_above_272k_tokens"),
+            per_m("output_cost_per_token_above_272k_tokens"),
+            per_m("cache_read_input_token_cost_above_272k_tokens"),
+        ) {
+            (Some(i), Some(o), Some(cr)) if i > 0.0 && o > 0.0 && cr >= 0.0 => Some((i, o, cr)),
+            _ => None,
+        };
         out.insert(
             model.clone(),
             Price {
@@ -905,6 +924,7 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
                 cache_write_200k: per_m("cache_creation_input_token_cost_above_200k_tokens"),
                 cache_write_1h: per_m("cache_creation_input_token_cost_above_1hr"),
                 cache_write_1h_200k: per_m("cache_creation_input_token_cost_above_1hr_above_200k_tokens"),
+                codex_272k,
             },
         );
     }
@@ -1384,6 +1404,7 @@ fn scaled_price(p: &Price, m: f64) -> Price {
         cache_write_200k: scale(p.cache_write_200k),
         cache_write_1h: scale(p.cache_write_1h),
         cache_write_1h_200k: scale(p.cache_write_1h_200k),
+        codex_272k: p.codex_272k.map(|(i, o, cr)| (i * m, o * m, cr * m)),
     }
 }
 
@@ -1410,7 +1431,11 @@ fn resolve(s: &Store, model: &str, depth: u8) -> Option<Price> {
     // in every source still prices as genuinely free, never as unpriced.
     let real = |p: &&Price| p.input > 0.0 || p.output > 0.0;
     if let Some(p) = s.supplement.get(&canonical).filter(real) {
-        return Some(*p);
+        // The supplement can override base rates (notably 6.1 Sol)
+        // without supplying a Codex-specific long-context tier.
+        let mut price = *p;
+        price.codex_272k = price.codex_272k.or_else(|| s.litellm.get(&canonical)?.codex_272k);
+        return Some(price);
     }
     // Moonshot bills Pane's Kimi Code / API logs on its own card. LiteLLM
     // and models.dev mix reseller markups and stubs that drop cache-hit
@@ -2012,6 +2037,26 @@ mod tests {
 
     fn usage(input: f64, output: f64, cache_read: f64, w5m: f64, w1h: f64) -> Usage {
         Usage { input, output, cache_read, cache_write_5m: w5m, cache_write_1h: w1h }
+    }
+
+    #[test]
+    fn codex_tier_survives_supplement_base_override_without_changing_other_providers() {
+        let model = "gpt-6.1-sol";
+        let mut store = super::Store::default();
+        store.litellm = super::parse_litellm(&serde_json::json!({
+            "gpt-6.1-sol": {
+                "input_cost_per_token": 0.000003, "output_cost_per_token": 0.000009,
+                "input_cost_per_token_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.000015,
+                "cache_read_input_token_cost_above_272k_tokens": 0.0000002
+            }
+        }));
+        store.supplement.insert(model.into(), Price::flat(2.0, 10.0, 0.1, 2.5));
+        let price = super::resolve(&store, model, 0).unwrap();
+        let (i, o, cr) = price.codex_272k.unwrap();
+        assert!((i - 4.0).abs() + (o - 15.0).abs() + (cr - 0.2).abs() < 1e-9);
+        assert_eq!(request_cost(&price, &usage(300_000.0, 0.0, 0.0, 0.0, 0.0), true), 0.6);
+        assert_eq!(super::scaled_price(&price, 2.0).codex_272k, Some((i * 2.0, o * 2.0, cr * 2.0)));
     }
 
     #[test]
