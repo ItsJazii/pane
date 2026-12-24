@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.11 — 2026-12-24
 
 ### Added
-- **Christmas in Pane (Dec 15 – Jan 2).** Frosted Pines in dark mode
+- **Christmas in Pane (Dec 15 – Jan 2, #371).** Frosted Pines in dark mode
   and Holly & Gold in light mode keep the usual card layout. Snow falls
   steadily with occasional flurries while the dashboard is open.
   Switch off **Snowfall** in Settings to keep the decorations without
@@ -12,14 +12,18 @@
   reduced motion and stays off in widgets.
 
 ### Fixed
-- **Codex spend no longer disappears when a session log grows past 512 MiB.**
+- **Codex spend no longer disappears when a session log grows past 512 MiB (#370).**
   Pane restores recorded usage to Today, Yesterday, Last 30 Days, Usage
   Trend and Total Spend. Large histories may take several refreshes to
-  catch up. Progress survives restarts; no new chat or sign-in is needed.
+  catch up. Progress survives restarts. Pane rechecks synced logs that
+  shrink or change without growing. No new chat or sign-in is needed.
 - **Codex long-context pricing.** GPT-6.1/6.2 Sol and GPT-6.2/6.3 Astra
   now use long-context rates above 272,000 prompt tokens, including cached
   input. This corrects API-equivalent estimates, not subscription charges
   or quota bars.
+
+### Maintenance
+- Updated the Vite build tool from 6.4.5 to 6.4.6 (#369).
 
 ## 0.5.10 — 2026-12-22
 
