@@ -92,7 +92,7 @@ export function startSnowfall(): () => void {
     previous = lastActivity;
     timer = window.setInterval(draw, 1000 / 24);
   };
-  const events = ["pointermove", "wheel", "keydown"];
+  const events = ["pointerdown", "pointermove", "wheel", "keydown"];
   const pause = () => {
     for (const event of events) window.removeEventListener(event, wake);
     stop();
