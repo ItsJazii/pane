@@ -225,7 +225,10 @@ fn overflow_key(model: &str) -> String {
 
 struct FileEntry {
     mtime: SystemTime,
+    /// Length observed alongside `mtime`, including any unread suffix.
     size: u64,
+    /// End of the validated prefix; only equal to size after a full scan.
+    offset: u64,
     /// Pricing-catalog generation the file was priced under. A catalog
     /// refresh bumps the generation; the entry is then kept only if its
     /// recorded price probes still replay identically (see `PriceProbe`).
@@ -248,6 +251,12 @@ struct FileEntry {
     claude: Option<ClaudeFileState>,
     /// Pi message-id checkpoint. Same replay problem as Claude.
     pi_seen: HashSet<String>,
+}
+
+impl FileEntry {
+    fn complete_for(&self, meta: &fs::Metadata) -> bool {
+        self.offset == self.size && self.size == meta.len() && meta.modified().ok() == Some(self.mtime)
+    }
 }
 
 /// One pricing question a file's parse asked, together with the answer it
@@ -400,7 +409,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 9; // Codex checkpoints may resume inside a discarded line
+const PERSIST_VERSION: u32 = 10; // Separate the file length from the backfill offset.
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -421,6 +430,7 @@ struct PersistEntry {
     mtime_secs: u64,
     mtime_nanos: u32,
     size: u64,
+    offset: u64,
     days: Vec<(i32, String, f64, f64)>,
     /// Hourly buckets — (hour index, model key, cost, tokens).
     #[serde(default)]
@@ -502,6 +512,7 @@ fn load_persisted_cache() {
                 FileEntry {
                     mtime,
                     size: e.size,
+                    offset: e.offset,
                     gen,
                     probes: e.probes,
                     data,
@@ -547,6 +558,7 @@ fn save_persisted_cache() {
                 mtime_secs: d.as_secs(),
                 mtime_nanos: d.subsec_nanos(),
                 size: e.size,
+                offset: e.offset,
                 days: e
                     .data
                     .days
@@ -1193,27 +1205,29 @@ fn walk_jsonl(root: &Path, out: &mut Vec<PathBuf>, codex: bool) {
     }
 }
 
-/// A later write that only appended bytes. Session logs are JSONL; a
-/// rewrite (shrink or same-size mtime bump) must full-parse. A larger
-/// rewrite that keeps growing past the cached size is caught by the
-/// prefix fingerprint — empty fingerprints (older cache) still tail.
+/// Resume an unchanged partial scan or an append. Check for rewrites
+/// against the original file length, not just the bytes already parsed:
+/// a synced replacement can preserve both ends of the cached prefix.
 fn cached_prefix(
     map: &HashMap<PathBuf, FileEntry>,
     path: &Path,
-    size: u64,
+    meta: &fs::Metadata,
     gen: u64,
 ) -> Option<(FileData, Vec<PriceProbe>, u64)> {
     let entry = map.get(path)?;
-    if size <= entry.size {
+    let size = meta.len();
+    if size <= entry.offset || size < entry.size
+        || (size == entry.size && meta.modified().ok() != Some(entry.mtime))
+    {
         return None;
     }
     if !(entry.gen == gen || probes_still_vouch(&entry.probes, &entry.data)) {
         return None;
     }
-    if !prefix_still_matches(path, entry.size, &entry.prefix_head, &entry.prefix_tail) {
+    if !prefix_still_matches(path, entry.offset, &entry.prefix_head, &entry.prefix_tail) {
         return None;
     }
-    Some((entry.data.clone(), entry.probes.clone(), entry.size))
+    Some((entry.data.clone(), entry.probes.clone(), entry.offset))
 }
 
 /// Hostile/corrupt persist blobs must not sit in RAM. Oversized marks
@@ -1255,16 +1269,13 @@ fn cache_unchanged(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let size = meta.len();
     let gen = pricing::generation();
     cache()
         .lock()
         .ok()
         .and_then(|map| {
             map.get(path).map(|e| {
-                e.mtime == mtime
-                    && e.size == size
+                e.complete_for(&meta)
                     && (e.gen == gen || probes_still_vouch(&e.probes, &e.data))
             })
         })
@@ -1279,7 +1290,7 @@ fn will_resume_tail(path: &Path) -> bool {
     cache()
         .lock()
         .ok()
-        .and_then(|map| cached_prefix(&map, path, meta.len(), gen))
+        .and_then(|map| cached_prefix(&map, path, &meta, gen))
         .is_some()
 }
 
@@ -1382,14 +1393,14 @@ fn prefix_still_matches(path: &Path, end: u64, head: &[u8], tail: &[u8]) -> bool
 
 fn remember_file(
     path: &Path,
-    mtime: SystemTime,
-    cached_size: u64,
+    meta: &fs::Metadata,
+    offset: u64,
     gen: u64,
     probes: Vec<PriceProbe>,
     data: FileData,
     codex: Option<CodexFileState>,
 ) {
-    let (prefix_head, prefix_tail) = read_prefix_marks(path, cached_size);
+    let (prefix_head, prefix_tail) = read_prefix_marks(path, offset);
     if let Ok(mut map) = cache().lock() {
         let (grok_models, claude, pi_seen) = map
             .get(path)
@@ -1404,8 +1415,9 @@ fn remember_file(
         map.insert(
             path.to_path_buf(),
             FileEntry {
-                mtime,
-                size: cached_size,
+                mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                size: meta.len(),
+                offset,
                 gen,
                 probes,
                 data,
@@ -1451,7 +1463,6 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         oversized_log(path, meta.len());
         return FileData::default();
     }
-    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let size = meta.len();
 
     if let Ok(mut t) = touched().lock() {
@@ -1460,7 +1471,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     let gen = pricing::generation();
     if let Ok(mut map) = cache().lock() {
         if let Some(entry) = map.get_mut(path) {
-            if entry.mtime == mtime && entry.size == size {
+            if entry.complete_for(&meta) {
                 if entry.gen == gen {
                     return entry.data.clone();
                 }
@@ -1483,7 +1494,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         .lock()
         .ok()
         .and_then(|map| {
-            let prefix = cached_prefix(&map, path, size, gen)?;
+            let prefix = cached_prefix(&map, path, &meta, gen)?;
             if is_codex {
                 codex = Some(map.get(path)?.codex.clone()?);
             }
@@ -1580,7 +1591,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         return data;
     }
 
-    remember_file(path, mtime, last_complete, gen, probes, data.clone(), codex);
+    remember_file(path, &meta, last_complete, gen, probes, data.clone(), codex);
     data
 }
 
@@ -4609,6 +4620,7 @@ mod tests {
                 mtime_secs: 1_784_600_000,
                 mtime_nanos: 123_456_700, // NTFS 100ns precision must survive
                 size: 4096,
+                offset: 3072,
                 days: vec![(739_000, "claude-fable-5".into(), 1.25, 40_000.0)],
                 hours: vec![(495_123, "claude-fable-5".into(), 0.75, 24_000.0)],
                 unpriced: vec![("mystery-model".into(), 3)],
@@ -4638,6 +4650,7 @@ mod tests {
         assert_eq!(back.corrections, doc.corrections);
         let (a, b) = (&back.entries[0], &doc.entries[0]);
         assert_eq!(a.path, b.path);
+        assert_eq!(a.offset, b.offset);
         assert_eq!((a.mtime_secs, a.mtime_nanos, a.size), (b.mtime_secs, b.mtime_nanos, b.size));
         assert_eq!(a.days, b.days);
         assert_eq!(a.hours, b.hours);
@@ -4931,7 +4944,7 @@ mod tests {
         fs::write(&path, format!("{first_line}\n{}", &second_line[..12])).unwrap();
         let first = file_days(&path, &mut |line, data| kimi_line(line, data));
         assert!((tokens_sum(&first) - 1_000.0).abs() < 0.001);
-        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.size).unwrap_or(0);
+        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.offset).unwrap_or(0);
         assert_eq!(cached_size, first_line.len() as u64 + 1);
 
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -4975,7 +4988,7 @@ mod tests {
             "closed file without a trailing newline must still count, got {}",
             tokens_sum(&first)
         );
-        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.size).unwrap_or(0);
+        let cached_size = cache().lock().unwrap().get(&path).map(|e| e.offset).unwrap_or(0);
         assert_eq!(cached_size, first_line.len() as u64 + 1 + second_line.len() as u64);
 
         let again = file_days(&path, &mut |line, data| kimi_line(line, data));
@@ -5067,7 +5080,7 @@ mod tests {
         let incomplete_len = fs::metadata(&path).unwrap().len();
         if let Ok(mut map) = cache().lock() {
             if let Some(e) = map.get_mut(&path) {
-                e.size = incomplete_len;
+                e.offset = incomplete_len;
                 e.prefix_head.clear();
                 e.prefix_tail.clear();
             }
@@ -5255,7 +5268,7 @@ mod tests {
         let grown = codex_scan_files_bounded(files, &[], &mut budget);
         assert_eq!(budget, 0);
         assert_eq!(tokens_sum(&grown), 3_300.0);
-        assert_eq!(cache().lock().unwrap()[&path].size, end);
+        assert_eq!(cache().lock().unwrap()[&path].offset, end);
         assert_eq!(tokens_sum(&codex_scan_files_bounded(files, &[], &mut budget)), 3_300.0);
 
         f.set_len(end).unwrap();
@@ -5267,6 +5280,47 @@ mod tests {
         assert_eq!(tokens_sum(&result), 4_400.0);
         assert_eq!(result.days.len(), 1);
         assert_eq!(tokens_sum(&codex_scan_files(files, &[])), 4_400.0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_backfill_restarts_on_replacement_even_with_matching_prefix_marks() {
+        let home = orca_test_root("backfill-replacement");
+        let path = write_rollout(&home, "rollout-synced.jsonl", 0);
+        let files = std::slice::from_ref(&path);
+        let turn = fs::read_to_string(&path).unwrap();
+        let prefix = |input| {
+            let line = token_count_line("2026-08-18T10:00:01Z", None, (input, 100.0));
+            format!("{turn}\n{line}\n{}\n", " ".repeat(PREFIX_TAIL))
+        };
+        let offset = prefix(1_000.0).len() as u64;
+        let write = |tokens, size, mtime| {
+            let text = prefix(tokens);
+            assert_eq!(text.len() as u64, offset);
+            fs::write(&path, text).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(size).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let scan = || {
+            let mut budget = offset;
+            tokens_sum(&codex_scan_files_bounded(files, &[], &mut budget))
+        };
+        let start = SystemTime::now() - Duration::from_secs(60);
+        let later = start + Duration::from_secs(30);
+        let size = MAX_LOG_FILE_BYTES + 2;
+        write(1_000.0, size, start);
+        assert_eq!(scan(), 1_100.0);
+        let marks = read_prefix_marks(&path, offset);
+        assert!(will_resume_tail(&path));
+        write(2_000.0, size, later);
+        assert_eq!(read_prefix_marks(&path, offset), marks);
+        assert_eq!(scan(), 2_100.0, "same-size replacement with a new mtime");
+        write(3_000.0, size - 1, later);
+        assert_eq!(scan(), 3_100.0, "shrink still longer than the checkpoint");
+        write(4_000.0, offset, later);
+        assert!(!cache_unchanged(&path), "shrink to the exact checkpoint");
+        assert_eq!(scan(), 4_100.0);
         fs::remove_dir_all(home).unwrap();
     }
 
