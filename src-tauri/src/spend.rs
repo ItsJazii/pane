@@ -257,6 +257,16 @@ impl FileEntry {
     fn complete_for(&self, meta: &fs::Metadata) -> bool {
         self.offset == self.size && self.size == meta.len() && meta.modified().ok() == Some(self.mtime)
     }
+
+    /// A sync can replace the entire file without changing the bytes at
+    /// the ends of the parsed region. Only trust an unchanged partial file
+    /// or a real increase over its original length, never just the offset.
+    fn can_resume(&self, meta: &fs::Metadata) -> bool {
+        let len = meta.len();
+        self.offset <= self.size
+            && self.offset < len
+            && (len > self.size || (len == self.size && meta.modified().ok() == Some(self.mtime)))
+    }
 }
 
 /// One pricing question a file's parse asked, together with the answer it
@@ -1205,20 +1215,16 @@ fn walk_jsonl(root: &Path, out: &mut Vec<PathBuf>, codex: bool) {
     }
 }
 
-/// Resume an unchanged partial scan or an append. Check for rewrites
-/// against the original file length, not just the bytes already parsed:
-/// a synced replacement can preserve both ends of the cached prefix.
-fn cached_prefix(
-    map: &HashMap<PathBuf, FileEntry>,
+/// Keep the validated checkpoint and its totals together. Callers only
+/// checking whether to warm a parser don't need to clone the whole entry.
+fn cached_prefix<'a>(
+    map: &'a HashMap<PathBuf, FileEntry>,
     path: &Path,
     meta: &fs::Metadata,
     gen: u64,
-) -> Option<(FileData, Vec<PriceProbe>, u64)> {
+) -> Option<&'a FileEntry> {
     let entry = map.get(path)?;
-    let size = meta.len();
-    if size <= entry.offset || size < entry.size
-        || (size == entry.size && meta.modified().ok() != Some(entry.mtime))
-    {
+    if !entry.can_resume(meta) {
         return None;
     }
     if !(entry.gen == gen || probes_still_vouch(&entry.probes, &entry.data)) {
@@ -1227,7 +1233,7 @@ fn cached_prefix(
     if !prefix_still_matches(path, entry.offset, &entry.prefix_head, &entry.prefix_tail) {
         return None;
     }
-    Some((entry.data.clone(), entry.probes.clone(), entry.offset))
+    Some(entry)
 }
 
 /// Hostile/corrupt persist blobs must not sit in RAM. Oversized marks
@@ -1290,8 +1296,7 @@ fn will_resume_tail(path: &Path) -> bool {
     cache()
         .lock()
         .ok()
-        .and_then(|map| cached_prefix(&map, path, &meta, gen))
-        .is_some()
+        .is_some_and(|map| cached_prefix(&map, path, &meta, gen).is_some())
 }
 
 fn load_grok_models(path: &Path) -> HashMap<i64, String> {
@@ -1489,16 +1494,13 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
 
     // Restore the checkpoint only for the exact prefix we accepted. A
     // rewrite or a price change must also reset the model and replay gate.
-    let mut codex = None;
-    let (mut data, start_probes, mut from) = cache()
+    let (mut data, start_probes, mut from, mut codex) = cache()
         .lock()
         .ok()
         .and_then(|map| {
-            let prefix = cached_prefix(&map, path, &meta, gen)?;
-            if is_codex {
-                codex = Some(map.get(path)?.codex.clone()?);
-            }
-            Some(prefix)
+            let entry = cached_prefix(&map, path, &meta, gen)?;
+            let state = if is_codex { Some(entry.codex.clone()?) } else { None };
+            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state))
         })
         .unwrap_or_default();
     if large && matches!(&parser, LogParser::Codex { budget } if **budget == 0) {
