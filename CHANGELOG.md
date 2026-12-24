@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Codex spend no longer disappears when a session grows past 512 MiB.**
+  Pane reads large rollouts in bounded passes and restores recorded usage
+  to daily totals, the 30-day trend and Total Spend.
+- **Codex Sol and Astra estimates** now use long-context rates above
+  272,000 prompt tokens, including cached input. Quota bars are unchanged.
+
 ## 0.5.10 — 2026-12-22
 
 ### Fixed
