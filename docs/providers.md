@@ -684,10 +684,17 @@ the Grok CLI, or only the desktop app, still gets the card.
   installs never get a third quota row. Balance/Vouchers sit behind
   Show more on that bar. Local spend from
   `~\.kimi-code\sessions\**\wire.jsonl` (one usage.record per turn),
-  priced at Moonshot's published API rates (K3.1 Pro $2/$10/$0.20,
+  priced at [Moonshot's API rates](https://platform.kimi.ai/docs/pricing/chat)
+  per million tokens (input/output/cache hit): K3.2 Flash $0.30/$1.20/$0.006,
+  K3.1 Pro $2/$10/$0.20,
   K3.1 Pro Highspeed $4/$20/$0.20; K3 $3/$15/$0.30 cache;
   K2.7 Code $0.95/$4/$0.19, HighSpeed 2×; K2.6 $0.95/$4/$0.16;
-  K2.5 $0.60/$3/$0.10; V1 8k/32k/128k at $0.20/$2, $1/$3, $2/$5).
+  K2.5 $0.60/$3/$0.10; V1 8k/32k/128k at $0.20/$2, $1/$3, $2/$5.
+  The pricing feed maps `kimi-code/k3.2-flash` and `k3.2-flash` to
+  `kimi-k3.2-flash` and estimates `Kimi Preview Beta/kimi-1218-preview`
+  at the same rates. Flash cache writes cost $0.30/MTok for the default
+  five minutes or $0.60/MTok for one hour. Kimi Code logs without a TTL
+  use five minutes. These are usage estimates, not subscription charges.
   Plan logs name K3.1 Pro `k3.1-pro` / `kimi-code/k3.1-pro`, K3 `k3` /
   `kimi-code/k3` and K2.7 Code `kimi-for-coding`; those map to the same
   cards as `kimi-k3.1-pro`, `kimi-k3` and `kimi-k2.7-code`.
