@@ -3425,6 +3425,38 @@ mod tests {
     }
 
     #[test]
+    fn shipped_feed_prices_kimi_flash_plan_and_1218_preview() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../pricing/supplement.json")).unwrap();
+        let mut s = super::Store::default();
+        // The short plan id is listed as free, unlike the API id.
+        s.modelsdev.insert("k3.2-flash".into(), Price::flat(0.0, 0.0, 0.0, 0.0));
+        super::apply_supplement(&mut s, &doc);
+        for slug in [
+            "k3.2-flash",
+            "kimi-code/k3.2-flash",
+            "kimi-k3.2-flash",
+            "moonshot-ai/kimi-k3.2-flash",
+            "moonshotai/kimi-k3-2-flash",
+            "kimi-oauth/k3.2-flash",
+            "Kimi Preview Beta/kimi-1218-preview",
+            "kimi-1218-preview",
+        ] {
+            let p = super::resolve(&s, slug, 0).unwrap_or_else(|| panic!("{slug} did not price"));
+            assert_eq!(
+                (p.input, p.output, p.cache_read, p.cache_write),
+                (0.30, 1.20, 0.006, 0.30),
+                "{slug}"
+            );
+            let u = usage(100_000.0, 10_000.0, 700_000.0, 50_000.0, 50_000.0);
+            assert!((super::request_cost(&p, &u, true) - 0.0912).abs() < 1e-9, "{slug}");
+        }
+        for other in ["Kimi Preview Beta/kimi-1219-preview", "other/k3.2-flash", "k3.2-flash-free"] {
+            assert!(super::resolve(&s, other, 0).is_none(), "{other}");
+        }
+    }
+
+    #[test]
     fn shipped_feed_prices_swe_2_1() {
         let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
         let doc: serde_json::Value =
