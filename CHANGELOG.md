@@ -1,12 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.5.12 — 2027-01-01
 
 ### Fixed
-- **Grok Build CLI API usage.** Pane now combines local Grok profiles
-  on one card, resolves per-profile model aliases and recovers existing
-  usage from their logs. Grok 5 Beta estimates include cached input and
-  the higher rate starting at 256,000 prompt tokens.
+- **Grok Build CLI API usage (#374).** Pane now combines local profiles
+  on one Grok card, including API profiles and linked folders. It uses
+  each profile's model aliases and counts the same log only once.
+  Logs larger than 512 MiB load across refreshes and resume after restart.
+- **Grok 5 Beta pricing (#374).** Pane applies the cache discount and
+  switches the whole request to long-context rates at 256,000 prompt
+  tokens, including cached input.
+- **Kimi Code pricing (#373).** K3.2 Flash and the 1218 preview now use
+  Flash API rates instead of showing $0. This correction is also available
+  through Pane's pricing feed. These estimates are not subscription charges.
 
 ## 0.5.11 — 2026-12-24
 

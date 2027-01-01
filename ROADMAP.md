@@ -1,9 +1,9 @@
 # Roadmap — full Mac parity (and beyond)
 
-**Status (v0.5.11, 2026-12-24): every wave below is shipped.** Pane
-recovers Codex usage from session logs larger than 512 MiB and applies
-long-context pricing to newer Sol and Astra models. The Christmas theme
-follows the light or dark appearance, with a separate snowfall switch.
+**Status (v0.5.12, 2027-01-01): every wave below is shipped.** Pane
+combines Grok Build CLI profiles on one card and resumes large Grok and
+Codex logs across restarts. Spend estimates now cover Grok 5 Beta's
+long-context rates and Kimi K3.2 Flash, including the 1218 preview.
 
 Pane has full feature parity with the macOS original plus 24 providers
 (Cursor and Grok are now one Grok
