@@ -3530,28 +3530,31 @@ fn grok() -> ProviderSpend {
 }
 
 fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
-    let mut roots: Vec<_> = explicit.into_iter().collect();
+    let mut discovered = Vec::new();
     if let Some(home) = home {
-        roots.push(home.join(".grok"));
+        discovered.push(home.join(".grok"));
         // Resolve the fixed log path through junctions without walking
         // their contents. Physical file identity below handles aliases.
-        let mut extra = Vec::new();
         if let Ok(entries) = fs::read_dir(home) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(".grok-")
                     && entry.path().join("logs/unified.jsonl").is_file()
                 {
-                    extra.push(entry.path());
+                    discovered.push(entry.path());
                 }
             }
         }
-        extra.sort();
-        roots.extend(extra);
+        // Prefer the owning config over an earlier-sorting profile that
+        // redirects just its logs. A whole-profile junction keeps its config.
+        discovered[1..].sort();
+        discovered.sort_by_cached_key(|root| {
+            root.join("logs").is_symlink() || root.join("logs/unified.jsonl").is_symlink()
+        });
     }
 
     let mut seen = HashSet::new();
     let mut all = FileData::default();
-    for root in roots {
+    for root in explicit.into_iter().chain(discovered) {
         let path = root.join("logs").join("unified.jsonl");
         // Keep the handles until the scan finishes. Explicit roots take
         // precedence when two paths point to the same physical log.
@@ -4647,28 +4650,39 @@ mod tests {
         let base = std::env::temp_dir().join(format!("pane-grok-links-{}", std::process::id()));
         let home = base.join("home");
         let target = base.join("external");
-        let profile = home.join(".grok-api");
-        let other = home.join(".grok-other");
+        let profile = home.join(".grok-xai-native");
+        let other = home.join(".grok-api");
         fs::create_dir_all(&other).unwrap();
         fs::create_dir_all(target.join("logs")).unwrap();
         let usage = json!({
             "ts": Utc::now().to_rfc3339(), "pid": 1, "msg": "shell.turn.inference_done",
             "ctx": {"prompt_tokens": 42}
         });
-        let change = r#"{"pid":1,"msg":"model changed","ctx":{"model":"grok-5-beta"}}"#;
+        let change = r#"{"pid":1,"msg":"model changed","ctx":{"model":"pane-linked-alias"}}"#;
+        pricing::seed_price_for_test("pane-linked-owner", pricing::Price::flat(2.0, 4.0, 0.2, 2.0));
+        fs::write(target.join("config.toml"), "[model.pane-linked-alias]\nmodel = 'pane-linked-owner'\n").unwrap();
         fs::write(target.join("logs/unified.jsonl"), format!("{change}\n{usage}\n")).unwrap();
         let junction = |link: &Path, source: &Path| {
             assert!(std::process::Command::new("cmd")
                 .args(["/D", "/C", "mklink", "/J"])
                 .arg(link).arg(source).status().unwrap().success());
         };
-        let tokens = || tokens_sum(&grok_profiles(Some(&home), None));
+        let check_owner = || {
+            let data = grok_profiles(Some(&home), None);
+            assert_eq!(tokens_sum(&data), 42.0);
+            assert!((cost_sum(&data) - 0.000084).abs() < 1e-12);
+            assert!(data.unpriced.is_empty());
+        };
         junction(&profile, &target);
-        assert_eq!(tokens(), 42.0);
+        check_owner();
         junction(&other.join("logs"), &target.join("logs"));
-        assert_eq!(tokens(), 42.0);
+        check_owner();
+        // An explicit CLI home wins over the discovered owner.
+        let selected = grok_profiles(Some(&home), Some(other.clone()));
+        assert_eq!(tokens_sum(&selected), 42.0);
+        assert_eq!(selected.unpriced["pane-linked-alias"], 1);
         fs::remove_dir(profile).unwrap();
-        assert_eq!(tokens(), 42.0);
+        assert_eq!(tokens_sum(&grok_profiles(Some(&home), None)), 42.0);
         fs::remove_dir_all(base).unwrap();
     }
 

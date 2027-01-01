@@ -255,8 +255,9 @@ the Grok CLI, or only the desktop app, still gets the card.
   `~\.grok`, and direct `~\.grok-*` profile directories such as
   `~\.grok-xai-native`, including profiles or log folders relocated
   through Windows junctions. It combines the logs on one Grok card. Paths to
-  the same physical file count once, with an explicit `GROK_HOME` taking
-  priority. Keep independent backup copies outside this naming pattern.
+  the same physical file count once. An explicit `GROK_HOME` takes
+  priority; otherwise Pane prefers the profile with its own log over a
+  redirected log. Keep independent backup copies outside this naming pattern.
 - Each profile's `[model.<alias>].model` in `config.toml` maps picker
   names to API model IDs. Changing a mapping reprices that log's history
   using the current mapping. Pane doesn't execute CLI provider commands.
