@@ -36,6 +36,7 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "ti
 chrono = "0.4"
 base64 = "0.22"
 dirs = "6"
+same-file = "1" # Deduplicate Grok profile logs, including NTFS hard links.
 rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 toml = "0.8"
 regex = "1"

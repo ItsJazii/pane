@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Grok Build CLI API usage.** Pane now combines local Grok profiles
+  on one card, resolves per-profile model aliases and recovers existing
+  usage from their logs. Grok 5 Beta estimates include cached input and
+  the higher rate starting at 256,000 prompt tokens.
+
 ## 0.5.11 — 2026-12-24
 
 ### Added

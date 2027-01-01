@@ -147,7 +147,11 @@ origins, dashboard URLs and raw responses. See [providers.md](providers.md).
   keys into the snapshot cache. Pane never renews MiniMax Code credentials.
 - **Spend accounting**: computed by reading the CLIs' local log files on
   your disk — including folders you add under Settings → Codex session
-  folders, which Pane only reads. The logs never leave your machine;
+  folders, which Pane only reads. For Grok CLI, Pane checks `GROK_HOME`,
+  `~\.grok` and direct `~\.grok-*` profiles for `logs\unified.jsonl`.
+  It uses local `config.toml` model mappings to price aliases. It doesn't
+  use additional profiles' sign-ins or API keys to fetch quotas.
+  The logs never leave your machine;
   only the public price tables are downloaded.
 
 ## The local HTTP API

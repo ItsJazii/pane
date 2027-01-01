@@ -10,8 +10,9 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -241,9 +242,9 @@ struct FileEntry {
     /// not regress. The tail alone is often a stable JSON suffix.
     prefix_head: Vec<u8>,
     prefix_tail: Vec<u8>,
-    /// Compact Grok pid→model checkpoint. Restored before a tail parse
-    /// so a model-change older than the 1 MB warmup still attributes.
+    /// Compact Grok pid→model checkpoint, scoped to a log and its aliases.
     grok_models: HashMap<i64, String>,
+    grok_alias_stamp: Option<u64>,
     /// Compact Codex totals/model/gate. Same idea — no 200 MB re-read.
     codex: Option<CodexFileState>,
     /// Claude `{mid}:{rid}` / sidechain checkpoints. A replay older
@@ -419,7 +420,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 10; // Separate the file length from the backfill offset.
+const PERSIST_VERSION: u32 = 11; // Grok model aliases are scoped to each log.
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -457,6 +458,8 @@ struct PersistEntry {
     prefix_tail: Vec<u8>,
     #[serde(default)]
     grok_models: Vec<(i64, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grok_alias_stamp: Option<u64>,
     #[serde(default)]
     codex: Option<CodexFileState>,
     #[serde(default)]
@@ -529,6 +532,7 @@ fn load_persisted_cache() {
                     prefix_head: clip_fingerprint(e.prefix_head, PREFIX_HEAD),
                     prefix_tail: clip_fingerprint(e.prefix_tail, PREFIX_TAIL),
                     grok_models: clip_grok_models(e.grok_models.into_iter().collect()),
+                    grok_alias_stamp: e.grok_alias_stamp,
                     codex: e.codex,
                     claude: clip_claude_ckpt(e.claude),
                     pi_seen: clip_pi_seen(e.pi_seen.into_iter().collect()),
@@ -589,6 +593,7 @@ fn save_persisted_cache() {
                 prefix_head: e.prefix_head.clone(),
                 prefix_tail: e.prefix_tail.clone(),
                 grok_models: e.grok_models.iter().map(|(k, v)| (*k, v.clone())).collect(),
+                grok_alias_stamp: e.grok_alias_stamp,
                 codex: e.codex.clone(),
                 claude: e.claude.clone(),
                 pi_seen: e.pi_seen.iter().cloned().collect(),
@@ -1299,22 +1304,6 @@ fn will_resume_tail(path: &Path) -> bool {
         .is_some_and(|map| cached_prefix(&map, path, &meta, gen).is_some())
 }
 
-fn load_grok_models(path: &Path) -> HashMap<i64, String> {
-    cache()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(path).map(|e| e.grok_models.clone()))
-        .unwrap_or_default()
-}
-
-fn store_grok_models(path: &Path, models: HashMap<i64, String>) {
-    if let Ok(mut map) = cache().lock() {
-        if let Some(e) = map.get_mut(path) {
-            e.grok_models = clip_grok_models(models);
-        }
-    }
-}
-
 fn load_claude_ckpt(path: &Path) -> Option<ClaudeFileState> {
     cache()
         .lock()
@@ -1404,18 +1393,16 @@ fn remember_file(
     probes: Vec<PriceProbe>,
     data: FileData,
     codex: Option<CodexFileState>,
+    grok: Option<(u64, HashMap<i64, String>)>,
 ) {
     let (prefix_head, prefix_tail) = read_prefix_marks(path, offset);
     if let Ok(mut map) = cache().lock() {
-        let (grok_models, claude, pi_seen) = map
+        let (claude, pi_seen) = map
             .get(path)
-            .map(|e| {
-                (
-                    e.grok_models.clone(),
-                    e.claude.clone(),
-                    e.pi_seen.clone(),
-                )
-            })
+            .map(|e| (e.claude.clone(), e.pi_seen.clone()))
+            .unwrap_or_default();
+        let (grok_alias_stamp, grok_models) = grok
+            .map(|(stamp, models)| (Some(stamp), clip_grok_models(models)))
             .unwrap_or_default();
         map.insert(
             path.to_path_buf(),
@@ -1429,6 +1416,7 @@ fn remember_file(
                 prefix_head,
                 prefix_tail,
                 grok_models,
+                grok_alias_stamp,
                 codex,
                 claude,
                 pi_seen,
@@ -1440,14 +1428,13 @@ fn remember_file(
 
 /// Parses one file into per-day totals, via the cache when unchanged.
 /// Growing logs only read the new tail. Stateless parsers (Kimi/Qwen)
-/// skip the 1 MB warmup — that I/O is only for Codex/Claude/Grok/Pi.
+/// skip the 1 MB warmup used by Claude/Pi.
 fn file_days(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -> FileData {
     file_days_inner(path, LogParser::Jsonl { parse, warm: false })
 }
 
 /// Same as `file_days`, but replays the last 1 MB of the cached prefix
-/// into a discard `FileData` so the caller's closure keeps Codex totals,
-/// Claude mids, Grok pid→model, and Pi seen ids.
+/// into a discard `FileData` so the caller's closure keeps its state.
 fn file_days_stateful(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -> FileData {
     file_days_inner(path, LogParser::Jsonl { parse, warm: true })
 }
@@ -1455,6 +1442,7 @@ fn file_days_stateful(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -
 enum LogParser<'a> {
     Jsonl { parse: &'a mut dyn FnMut(&str, &mut FileData), warm: bool },
     Codex { budget: &'a mut u64 },
+    Grok { aliases: &'a GrokAliases, stamp: u64 },
 }
 
 fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
@@ -1475,6 +1463,12 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     }
     let gen = pricing::generation();
     if let Ok(mut map) = cache().lock() {
+        if let LogParser::Grok { stamp, .. } = &parser {
+            // The user can change an alias without touching the log.
+            if map.get(path).is_some_and(|e| e.grok_alias_stamp != Some(*stamp)) {
+                map.remove(path);
+            }
+        }
         if let Some(entry) = map.get_mut(path) {
             if entry.complete_for(&meta) {
                 if entry.gen == gen {
@@ -1494,13 +1488,18 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
 
     // Restore the checkpoint only for the exact prefix we accepted. A
     // rewrite or a price change must also reset the model and replay gate.
-    let (mut data, start_probes, mut from, mut codex) = cache()
+    let (mut data, start_probes, mut from, mut codex, mut grok_models) = cache()
         .lock()
         .ok()
         .and_then(|map| {
             let entry = cached_prefix(&map, path, &meta, gen)?;
             let state = if is_codex { Some(entry.codex.clone()?) } else { None };
-            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state))
+            // If a busy log exceeded the PID checkpoint cap, re-read it
+            // rather than silently dropping long-running processes' turns.
+            if matches!(parser, LogParser::Grok { .. }) && entry.grok_models.is_empty() {
+                return None;
+            }
+            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state, entry.grok_models.clone()))
         })
         .unwrap_or_default();
     if large && matches!(&parser, LogParser::Codex { budget } if **budget == 0) {
@@ -1536,8 +1535,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     };
     if let Some(parse) = warmup {
         // Replay a bounded window of the cached prefix into a discard
-        // FileData so the caller's closure (Codex totals, Claude mids,
-        // Grok pid→model, Pi seen ids) is warm before the real tail.
+        // FileData so the caller's closure is warm before the real tail.
         // A failed warmup mutates that closure — do not full-rescan
         // with it or prefix events look like duplicates and vanish.
         match seek_warmup(&mut reader, from) {
@@ -1575,8 +1573,20 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         note_scan_gap();
         return data;
     }
+    let mut grok = None;
     let (read_ok, last_complete) = match parser {
         LogParser::Jsonl { parse, .. } => parse_jsonl_reader(&mut reader, parse, &mut data, from, None),
+        LogParser::Grok { aliases, stamp } => {
+            let result = parse_jsonl_reader(
+                &mut reader,
+                &mut |line, data| grok_line(&mut grok_models, aliases, line, data),
+                &mut data,
+                from,
+                None,
+            );
+            grok = Some((stamp, grok_models));
+            result
+        }
         LogParser::Codex { budget } => {
             let state = codex.get_or_insert_with(Default::default);
             let mut ordinary = size;
@@ -1593,7 +1603,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         return data;
     }
 
-    remember_file(path, &meta, last_complete, gen, probes, data.clone(), codex);
+    remember_file(path, &meta, last_complete, gen, probes, data.clone(), codex, grok);
     data
 }
 
@@ -3511,38 +3521,81 @@ fn pi_fold(
     (claude, codex, aihubmix, stepfun, minimax, plan_usd)
 }
 
-/// Grok CLI appends one global log at ~/.grok/logs/unified.jsonl (or under
-/// $GROK_HOME). Token counts ride on `shell.turn.inference_done` lines
-/// (prompt/completion/reasoning/cached_prompt); those rows carry no model
-/// id, so the active model is tracked per CLI process from the model-change
-/// events the CLI also logs — the same scheme the Mac scanner uses.
+/// Each CLI home has one unified log. A launcher can set GROK_HOME just
+/// for its child process, so Pane's own environment isn't enough.
 fn grok() -> ProviderSpend {
-    let root = std::env::var("GROK_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".grok"));
-    let path = root.join("logs").join("unified.jsonl");
-    let mut all = FileData::default();
-    if path.exists() {
-        if cache_unchanged(&path) {
-            merge_data(&mut all, file_days(&path, &mut |_, _| {}));
-        } else {
-        let tail = will_resume_tail(&path);
-        let mut model_by_pid = if tail { load_grok_models(&path) } else { HashMap::new() };
-        let data = if tail && !model_by_pid.is_empty() {
-            file_days(&path, &mut |line, data| grok_line(&mut model_by_pid, line, data))
-        } else if tail {
-            file_days_stateful(&path, &mut |line, data| grok_line(&mut model_by_pid, line, data))
-        } else {
-            file_days(&path, &mut |line, data| grok_line(&mut model_by_pid, line, data))
-        };
-        store_grok_models(&path, model_by_pid);
-        merge_data(&mut all, data);
-        }
-    }
-    build_spend("grok", "Grok", all)
+    let home = dirs::home_dir();
+    let explicit = std::env::var_os("GROK_HOME").filter(|p| !p.is_empty()).map(PathBuf::from);
+    build_spend("grok", "Grok", grok_profiles(home.as_deref(), explicit))
 }
 
-fn grok_line(model_by_pid: &mut HashMap<i64, String>, line: &str, data: &mut FileData) {
+fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
+    let mut roots: Vec<_> = explicit.into_iter().collect();
+    if let Some(home) = home {
+        roots.push(home.join(".grok"));
+        // Only direct profile directories, not a recursive home scan.
+        let mut extra = Vec::new();
+        if let Ok(entries) = fs::read_dir(home) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(".grok-")
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && fs::symlink_metadata(entry.path().join("logs")).is_ok_and(|m| m.is_dir())
+                    && fs::symlink_metadata(entry.path().join("logs/unified.jsonl")).is_ok_and(|m| m.is_file())
+                {
+                    extra.push(entry.path());
+                }
+            }
+        }
+        extra.sort();
+        roots.extend(extra);
+    }
+
+    let mut seen = HashSet::new();
+    let mut all = FileData::default();
+    for root in roots {
+        let path = root.join("logs").join("unified.jsonl");
+        // Keep the handles until the scan finishes. Explicit roots take
+        // precedence when two paths point to the same physical log.
+        let handle = match same_file::Handle::from_path(&path) {
+            Ok(h) => h,
+            Err(e) => {
+                gap_unless_notfound(&e);
+                continue;
+            }
+        };
+        if seen.insert(handle) {
+            let aliases = grok_aliases(&root.join("config.toml"));
+            // Fingerprint just the sorted alias pairs, not the config.
+            let mut hash = DefaultHasher::new();
+            aliases.hash(&mut hash);
+            let parser = LogParser::Grok { aliases: &aliases, stamp: hash.finish() };
+            merge_data(&mut all, file_days_inner(&path, parser));
+        }
+    }
+    all
+}
+
+type GrokAliases = BTreeMap<String, String>;
+
+fn grok_aliases(path: &Path) -> GrokAliases {
+    // Only [model.<picker id>].model identifies the model sent upstream.
+    // Never print config/parse errors or persist credentials or endpoints.
+    let mut aliases = GrokAliases::new();
+    let Ok(text) = providers::read_small_text(path, 512 * 1024, "Grok config") else { return aliases };
+    let Ok(doc) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) else { return aliases };
+    let Some(models) = doc.get("model").and_then(toml::Value::as_table) else { return aliases };
+    for (alias, entry) in models {
+        if let Some(id) = entry.get("model").and_then(toml::Value::as_str).map(str::trim) {
+            if !id.is_empty() && id != alias && id.len() <= MAX_MODEL_KEY && alias.len() <= MAX_MODEL_KEY {
+                aliases.insert(alias.clone(), id.to_string());
+            }
+        }
+    }
+    aliases
+}
+
+/// Token rows carry no model ID; the CLI reports model changes per PID.
+fn grok_line(model_by_pid: &mut HashMap<i64, String>, aliases: &GrokAliases, line: &str, data: &mut FileData) {
             if !line.contains("inference_done") && !line.contains("model") {
                 return;
             }
@@ -3564,7 +3617,8 @@ fn grok_line(model_by_pid: &mut HashMap<i64, String>, line: &str, data: &mut Fil
                 let m = m.trim();
                 if !m.is_empty() {
                     if let Some(pid) = pid {
-                        model_by_pid.insert(pid, m.to_string());
+                        let model = aliases.get(m).map(String::as_str).unwrap_or(m);
+                        model_by_pid.insert(pid, model.to_string());
                     }
                 }
                 return;
@@ -4532,6 +4586,80 @@ mod tests {
         d.days.values().map(|v| v.0).sum()
     }
 
+    #[test]
+    fn grok_profiles_dedup_logs_and_keep_aliases_and_pid_checkpoints_local() {
+        let home = std::env::temp_dir().join(format!("pane-grok-profiles-{}", std::process::id()));
+        let main = home.join(".grok");
+        let api = home.join(".grok-xai-native");
+        let linked = home.join(".grok-z-linked");
+        let unrelated = home.join("other");
+        for root in [&main, &api, &linked, &unrelated] {
+            fs::create_dir_all(root.join("logs")).unwrap();
+        }
+        let at = Utc::now();
+        let change = r#"{"pid":42,"msg":"model changed","ctx":{"model":"local"}}"#;
+        let usage = json!({
+            "ts": at.to_rfc3339(), "pid": 42, "msg": "shell.turn.inference_done",
+            "ctx": {"prompt_tokens": 256000, "cached_prompt_tokens": 255000,
+                    "completion_tokens": 400, "reasoning_tokens": 100}
+        });
+        let log = "logs/unified.jsonl";
+        let original = format!("{change}\n{usage}\n");
+        for root in [&main, &api, &unrelated] {
+            fs::write(root.join(log), &original).unwrap();
+        }
+        fs::hard_link(api.join(log), linked.join(log)).unwrap();
+        let set_alias = |root: &Path, id: &str| {
+            fs::write(root.join("config.toml"), format!("[model.local]\nmodel = \"{id}\"\n")).unwrap();
+        };
+        pricing::seed_price_for_test("pane-profile-a", pricing::Price::flat(1.0, 2.0, 0.1, 1.0));
+        pricing::seed_price_for_test("pane-profile-b", pricing::Price::flat(2.0, 4.0, 0.2, 2.0));
+        set_alias(&main, "pane-profile-a");
+        set_alias(&api, "pane-profile-b");
+        let scan = || grok_profiles(Some(&home), Some(api.clone()));
+        let day = day_of_utc(at);
+        let a = (day, "pane-profile-a".into());
+        let b = (day, "pane-profile-b".into());
+        let first = scan();
+        assert_eq!(tokens_sum(&first), 513_000.0);
+        assert!((first.days[&a].0 - 0.0275).abs() < 1e-9);
+        assert!((first.days[&b].0 - 0.055).abs() < 1e-9);
+        assert_eq!(grok_profiles(Some(&home), None).days, first.days);
+        assert_eq!(scan().days, first.days);
+        // A tail-only token row must retain the right PID after a cache hit.
+        fs::write(api.join(log), format!("{original}{usage}\n")).unwrap();
+        let tail = scan();
+        assert_eq!(tail.days[&a].1, 256_500.0);
+        assert_eq!(tail.days[&b].1, 513_000.0);
+        // Reprice unchanged logs when the profile's alias changes.
+        set_alias(&main, "pane-profile-b");
+        let merged = scan();
+        assert_eq!(merged.days.len(), 1);
+        assert_eq!(merged.days[&b].1, 769_500.0);
+        assert!((cost_sum(&merged) - 0.165).abs() < 1e-9);
+        fs::write(main.join("config.toml"), "bad [").unwrap();
+        assert_eq!(scan().days[&(day, "local".into())].1, 256_500.0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Opt in to a local-only replay, without fetching prices, publishing
+    /// results, or loading/saving the production spend cache.
+    #[test]
+    #[ignore]
+    fn grok_live_backfill() {
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let sp = grok();
+            let (usd, tokens) = sp.raw_models[0].get("grok-5-beta").copied().unwrap_or_default();
+            println!(
+                "Grok CLI {:?}: today ${:.6}/{:.0}, Grok 5 Beta ${usd:.8}/{tokens:.0}, unpriced {}",
+                start.elapsed(), sp.today.cost, sp.today.tokens, sp.unpriced
+            );
+            assert_eq!(sp.trend[TREND_DAYS - 1], sp.today.tokens);
+            assert!(sp.last30.tokens >= sp.today.tokens);
+        }
+    }
+
     // ---- Worker join: a panic must not read as a complete scan -----
 
     #[test]
@@ -4637,6 +4765,7 @@ mod tests {
                 prefix_head: b"head".to_vec(),
                 prefix_tail: b"abcd".to_vec(),
                 grok_models: vec![(42, "grok-4".into())],
+                grok_alias_stamp: Some(1234),
                 codex: None,
                 claude: Some(ClaudeFileState {
                     seen: ["msg_1:req_1".into()].into_iter().collect(),
@@ -4661,6 +4790,7 @@ mod tests {
         assert_eq!(a.prefix_head, b.prefix_head);
         assert_eq!(a.prefix_tail, b.prefix_tail);
         assert_eq!(a.grok_models, b.grok_models);
+        assert_eq!(a.grok_alias_stamp, b.grok_alias_stamp);
         assert_eq!(a.codex.is_none(), b.codex.is_none());
         assert_eq!(
             a.claude.as_ref().map(|s| s.seen.len()),

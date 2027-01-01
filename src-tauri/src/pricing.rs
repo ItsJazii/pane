@@ -42,6 +42,9 @@ pub struct Price {
     /// from the 200k tier used by other providers and in price probes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_272k: Option<(f64, f64, f64)>,
+    /// Grok 5 Beta bills the whole request starting at 256k prompt tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_256k: Option<(f64, f64, f64)>,
 }
 
 impl Price {
@@ -60,6 +63,7 @@ impl Price {
             cache_write_1h: None,
             cache_write_1h_200k: None,
             codex_272k: None,
+            grok_256k: None,
         }
     }
 }
@@ -88,6 +92,15 @@ pub fn request_cost(p: &Price, u: &Usage, apply_long_context: bool) -> f64 {
 /// OpenAI's Codex models at 272k).
 pub fn request_cost_at(p: &Price, u: &Usage, threshold: f64) -> f64 {
     let prompt = u.input + u.cache_read + u.cache_write_5m + u.cache_write_1h;
+    // Aggregated exports opt out of request-level tiers with infinity.
+    if let Some((input, output, read)) = p.grok_256k {
+        if threshold.is_finite() && prompt >= 256_000.0 {
+            return ((u.input + u.cache_write_5m + u.cache_write_1h) * input
+                + u.output * output
+                + u.cache_read * read)
+                / 1e6;
+        }
+    }
     let long = prompt > threshold;
     let pick = |base: f64, above: Option<f64>| if long { above.unwrap_or(base) } else { base };
     let input = pick(p.input, p.input_200k);
@@ -623,7 +636,7 @@ pub fn generation() -> u64 {
 // OpenRouter, Pane feed and dated pricing; 28: Coding Qwen4 Max Preview;
 // 29: Claude requestedModel fallback; 30: AIHubMix catalog; 31: Qwen4 Max Preview
 // estimate; 32: SWE-2 free card and SWE-2 Max Lightning promo.
-const CORRECTIONS_REV: u32 = 33; // Codex Sol/Astra 272k prompt tiers
+const CORRECTIONS_REV: u32 = 34; // Grok 5 Beta inclusive 256k prompt tier
 
 
 /// The corrections revision on its own — the spend cache treats a changed
@@ -911,6 +924,16 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
             (Some(i), Some(o), Some(cr)) if i > 0.0 && o > 0.0 && cr >= 0.0 => Some((i, o, cr)),
             _ => None,
         };
+        let grok_256k = match (
+            model.as_str(),
+            per_m("input_cost_per_token_above_256k_tokens"),
+            per_m("output_cost_per_token_above_256k_tokens"),
+            per_m("cache_read_input_token_cost_above_256k_tokens"),
+        ) {
+            ("grok-5-beta" | "xai/grok-5-beta", Some(i), Some(o), Some(cr))
+                if i > 0.0 && o > 0.0 && cr >= 0.0 => Some((i, o, cr)),
+            _ => None,
+        };
         out.insert(
             model.clone(),
             Price {
@@ -925,6 +948,7 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
                 cache_write_1h: per_m("cache_creation_input_token_cost_above_1hr"),
                 cache_write_1h_200k: per_m("cache_creation_input_token_cost_above_1hr_above_200k_tokens"),
                 codex_272k,
+                grok_256k,
             },
         );
     }
@@ -1405,6 +1429,7 @@ fn scaled_price(p: &Price, m: f64) -> Price {
         cache_write_1h: scale(p.cache_write_1h),
         cache_write_1h_200k: scale(p.cache_write_1h_200k),
         codex_272k: p.codex_272k.map(|(i, o, cr)| (i * m, o * m, cr * m)),
+        grok_256k: p.grok_256k.map(|(i, o, cr)| (i * m, o * m, cr * m)),
     }
 }
 
@@ -1430,6 +1455,17 @@ fn resolve(s: &Store, model: &str, depth: u8) -> Option<Price> {
     // placeholder loses to real rates anywhere while a model that is 0/0
     // in every source still prices as genuinely free, never as unpriced.
     let real = |p: &&Price| p.input > 0.0 || p.output > 0.0;
+    // Prefer xAI's own row over arbitrary gateway tail matches. Preserve
+    // catalog updates; fill a missing tier from the published beta card.
+    if matches!(canonical.as_str(), "grok-5-beta" | "xai/grok-5-beta") {
+        let vendor = s.litellm.get("xai/grok-5-beta").filter(real)
+            .or_else(|| s.litellm.get("grok-5-beta").filter(real));
+        let mut price = s.supplement.get(&canonical).filter(real).or(vendor)
+            .copied().unwrap_or_else(|| Price::flat(1.0, 3.0, 0.1, 1.0));
+        // https://docs.grok.com/developers/models/grok-5-beta
+        price.grok_256k = vendor.and_then(|p| p.grok_256k).or(Some((2.0, 6.0, 0.2)));
+        return Some(price);
+    }
     if let Some(p) = s.supplement.get(&canonical).filter(real) {
         // The supplement can override base rates (notably 6.1 Sol)
         // without supplying a Codex-specific long-context tier.
@@ -2037,6 +2073,31 @@ mod tests {
 
     fn usage(input: f64, output: f64, cache_read: f64, w5m: f64, w1h: f64) -> Usage {
         Usage { input, output, cache_read, cache_write_5m: w5m, cache_write_1h: w1h }
+    }
+
+    #[test]
+    fn grok_beta_prices_the_whole_request_from_256k_including_cache_not_output() {
+        let mut store = super::Store::default();
+        let short = usage(999.0, 500.0, 255_000.0, 0.0, 0.0);
+        let edge = usage(1_000.0, 500.0, 255_000.0, 0.0, 0.0);
+        for id in ["xai/grok-5-beta", "grok-5-beta"] {
+            let p = super::resolve(&store, id, 0).unwrap();
+            assert!((request_cost(&p, &short, true) - 0.027999).abs() < 1e-10);
+            assert!((request_cost(&p, &edge, true) - 0.056).abs() < 1e-10);
+            assert!((request_cost(&p, &edge, false) - 0.028).abs() < 1e-10);
+        }
+        let row = serde_json::json!({
+            "input_cost_per_token": 0.000003, "output_cost_per_token": 0.000009,
+            "input_cost_per_token_above_256k_tokens": 0.000004,
+            "output_cost_per_token_above_256k_tokens": 0.000012,
+            "cache_read_input_token_cost_above_256k_tokens": 0.0000004
+        });
+        store.litellm = super::parse_litellm(&serde_json::json!({
+            "xai/grok-5-beta": row, "other/grok-5-beta": row,
+        }));
+        let price = super::resolve(&store, "grok-5-beta", 0).unwrap();
+        assert!((request_cost(&price, &edge, true) - 0.112).abs() < 1e-10);
+        assert!(store.litellm["other/grok-5-beta"].grok_256k.is_none());
     }
 
     #[test]
