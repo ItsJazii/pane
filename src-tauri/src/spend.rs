@@ -418,7 +418,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 12; // Resumable Grok checkpoints include the alias stamp.
+const PERSIST_VERSION: u32 = 13; // Grok checkpoints use a compact PID-to-model index.
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -527,7 +527,7 @@ fn load_persisted_cache() {
                     data,
                     prefix_head: clip_fingerprint(e.prefix_head, PREFIX_HEAD),
                     prefix_tail: clip_fingerprint(e.prefix_tail, PREFIX_TAIL),
-                    grok: e.grok.filter(|state| state.models.len() <= MAX_GROK_PIDS),
+                    grok: e.grok,
                     codex: e.codex,
                     claude: clip_claude_ckpt(e.claude),
                     pi_seen: clip_pi_seen(e.pi_seen.into_iter().collect()),
@@ -811,6 +811,14 @@ pub struct WindowTotals {
 /// exists but its bytes didn't make it into this pass's totals.
 fn note_scan_gap() {
     SCAN_INCOMPLETE.store(true, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_SCAN_GAPS.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    // Other scanner tests may set the process-wide flag in parallel.
+    static THREAD_SCAN_GAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Set when any provider's file/dir was listed but couldn't be opened
@@ -1235,16 +1243,30 @@ fn cached_prefix<'a>(
     Some(entry)
 }
 
-/// Keep recent processes when a unified log spans thousands of sessions.
-/// Dropping the entire map at the limit would strand a partial backfill.
-const MAX_GROK_PIDS: usize = 4096;
-
+/// A PID can resume long after its last model event. Intern model names
+/// rather than evicting idle PIDs: each Windows PID needs just a small index.
 #[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct GrokFileState {
     stamp: u64,
-    models: HashMap<i64, (String, u64)>,
-    sequence: u64,
+    models: Vec<String>,
+    by_pid: HashMap<u32, u16>,
     discard_to_newline: bool,
+}
+
+impl GrokFileState {
+    fn select(&mut self, pid: u32, model: &str) {
+        let index = if model.len() > MAX_MODEL_KEY {
+            u16::MAX
+        } else if let Some(i) = self.models.iter().position(|m| m == model) {
+            i as u16
+        } else if self.models.len() < MAX_MODELS_PER_FILE {
+            self.models.push(model.to_owned());
+            (self.models.len() - 1) as u16
+        } else {
+            u16::MAX
+        };
+        self.by_pid.insert(pid, index);
+    }
 }
 
 /// Hostile/corrupt persist blobs must not sit in RAM. A 20 MB Claude
@@ -1484,9 +1506,17 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
             Some((entry.data.clone(), entry.probes.clone(), entry.offset, state, entry.grok.clone()))
         })
         .unwrap_or_default();
-    if large && matches!(&parser, LogParser::Codex { budget } | LogParser::Grok { budget, .. } if **budget == 0) {
-        note_scan_gap();
-        return data;
+    if large {
+        match &parser {
+            // Planned Grok backfill is unrelated to Claude/Codex quota
+            // samples. Actual read failures still mark a gap below.
+            LogParser::Grok { budget, .. } if **budget == 0 => return data,
+            LogParser::Codex { budget } if **budget == 0 => {
+                note_scan_gap();
+                return data;
+            }
+            _ => {}
+        }
     }
     PROBES.with(|p| *p.borrow_mut() = Some(start_probes));
     let file = match fs::File::open(path) {
@@ -2817,6 +2847,9 @@ fn parse_codex_chunk(
     size: u64,
     budget: &mut u64,
 ) -> (bool, u64) {
+    if *budget < size - from {
+        note_scan_gap();
+    }
     let mut discard = state.discard_to_newline;
     let result = parse_log_chunk(
         reader, &mut |line, data| codex_line(state, line, data),
@@ -2861,9 +2894,6 @@ fn parse_log_chunk(
         // The file shrank while open. Don't pair an old prefix with a
         // checkpoint/fingerprint from the replacement.
         return (false, from);
-    }
-    if end < size {
-        note_scan_gap();
     }
     if consumed - complete > MAX_LINE_BYTES as u64 {
         *discard_to_newline = true;
@@ -3610,7 +3640,7 @@ fn grok_line(state: &mut GrokFileState, aliases: &GrokAliases, line: &str, data:
             let Ok(v) = serde_json::from_str::<Value>(line) else { return };
             let Some(msg) = v.get("msg").and_then(Value::as_str) else { return };
             let ctx = v.get("ctx").cloned().unwrap_or(Value::Null);
-            let pid = v.get("pid").and_then(Value::as_i64);
+            let pid = v.get("pid").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             let model_field = match msg {
                 "model changed" => ctx.get("model"),
                 "model catalog: notifying clients" => ctx.get("current_model_id"),
@@ -3626,14 +3656,7 @@ fn grok_line(state: &mut GrokFileState, aliases: &GrokAliases, line: &str, data:
                 if !m.is_empty() {
                     if let Some(pid) = pid {
                         let model = aliases.get(m).map(String::as_str).unwrap_or(m);
-                        let model = if model.len() <= MAX_MODEL_KEY { model } else { OVERFLOW_MODEL_KEY };
-                        state.sequence = state.sequence.saturating_add(1);
-                        state.models.insert(pid, (model.to_string(), state.sequence));
-                        if state.models.len() > MAX_GROK_PIDS {
-                            let mut used: Vec<_> = state.models.values().map(|(_, seq)| *seq).collect();
-                            let cutoff = *used.select_nth_unstable(MAX_GROK_PIDS / 4).1;
-                            state.models.retain(|_, (_, seq)| *seq > cutoff);
-                        }
+                        state.select(pid, model);
                     }
                 }
                 return;
@@ -3654,23 +3677,24 @@ fn grok_line(state: &mut GrokFileState, aliases: &GrokAliases, line: &str, data:
             }
             // Token rows carry no model id — attribute via the row's process;
             // rows with no attributable model are excluded, like the Mac.
-            let Some((model, last_used)) = pid.and_then(|p| state.models.get_mut(&p)) else { return };
-            state.sequence = state.sequence.saturating_add(1);
-            *last_used = state.sequence;
-            let model = model.clone();
+            let Some(&index) = pid.and_then(|p| state.by_pid.get(&p)) else { return };
+            let Some(model) = state.models.get(index as usize) else {
+                note_unpriced(data, ts, OVERFLOW_MODEL_KEY, tokens);
+                return;
+            };
             // Static backstop only for recognizably Grok-family models
             // (catalog down); it has no cache rate, so cached tokens are
             // conservatively priced as fresh input there.
-            let price = probe_lookup(&model).or_else(|| {
+            let price = probe_lookup(model).or_else(|| {
                 if model.to_lowercase().contains("grok") {
-                    let (i, o) = grok_price(&model);
+                    let (i, o) = grok_price(model);
                     Some(pricing::Price::flat(i, o, i, i))
                 } else {
                     None
                 }
             });
             let Some(p) = price else {
-                note_unpriced(data, ts, &model, tokens);
+                note_unpriced(data, ts, model, tokens);
                 return;
             };
             let u = pricing::Usage {
@@ -3680,7 +3704,7 @@ fn grok_line(state: &mut GrokFileState, aliases: &GrokAliases, line: &str, data:
                 cache_write_5m: 0.0,
                 cache_write_1h: 0.0,
             };
-            add_event(data, ts, &model, cost_for(&model, &p, &u, 200_000.0, ts), tokens);
+            add_event(data, ts, model, cost_for(model, &p, &u, 200_000.0, ts), tokens);
 }
 
 /// OpenCode stores real per-message costs in its database — no pricing
@@ -4661,6 +4685,30 @@ mod tests {
     }
 
     #[test]
+    fn grok_idle_pid_retains_its_price_across_replay_and_restart() {
+        let mut state = GrokFileState::default();
+        let mut data = FileData::default();
+        let aliases = GrokAliases::new();
+        pricing::seed_price_for_test("pane-idle", pricing::Price::flat(2.0, 4.0, 0.2, 2.0));
+        for pid in 1..=4097 {
+            let model = if pid == 1 { "pane-idle" } else { "pane-other" };
+            let change = format!(r#"{{"pid":{pid},"msg":"model changed","ctx":{{"model":"{model}"}}}}"#);
+            grok_line(&mut state, &aliases, &change, &mut data);
+        }
+        assert_eq!(state.models.len(), 2);
+        let usage = json!({
+            "ts": Utc::now().to_rfc3339(), "pid": 1, "msg": "shell.turn.inference_done",
+            "ctx": {"prompt_tokens": 100}
+        }).to_string();
+        grok_line(&mut state, &aliases, &usage, &mut data);
+        assert_eq!(tokens_sum(&data), 100.0);
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        grok_line(&mut restored, &aliases, &usage, &mut data);
+        assert_eq!(tokens_sum(&data), 200.0);
+        assert!((cost_sum(&data) - 0.0004).abs() < 1e-12);
+    }
+
+    #[test]
     fn grok_large_log_resumes_on_growth_first_discovery_and_alias_edits() {
         use std::io::Write;
 
@@ -4687,8 +4735,10 @@ mod tests {
         f.set_len(MAX_LOG_FILE_BYTES + 1).unwrap();
         drop(f);
         let bytes = row.len() as u64;
+        let gaps = THREAD_SCAN_GAPS.with(|n| n.get());
         assert_eq!(tokens_sum(&scan(1, id, bytes)), 200.0);
         assert_eq!(tokens_sum(&scan(1, id, 0)), 200.0);
+        assert_eq!(THREAD_SCAN_GAPS.with(|n| n.get()), gaps);
 
         cache().lock().unwrap().remove(&path);
         let first = prefix.len() as u64;
@@ -4893,8 +4943,8 @@ mod tests {
                 prefix_head: b"head".to_vec(),
                 prefix_tail: b"abcd".to_vec(),
                 grok: Some(GrokFileState {
-                    stamp: 1234, models: [(42, ("grok-4".into(), 1))].into(),
-                    sequence: 1, discard_to_newline: true,
+                    stamp: 1234, models: vec!["grok-4".into()],
+                    by_pid: [(42, 0)].into(), discard_to_newline: true,
                 }),
                 codex: None,
                 claude: Some(ClaudeFileState {
