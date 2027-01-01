@@ -253,7 +253,8 @@ the Grok CLI, or only the desktop app, still gets the card.
 
 - Pane reads `logs\unified.jsonl` under `GROK_HOME` (if set for Pane),
   `~\.grok`, and direct `~\.grok-*` profile directories such as
-  `~\.grok-xai-native`. It combines the logs on one Grok card. Paths to
+  `~\.grok-xai-native`, including profiles or log folders relocated
+  through Windows junctions. It combines the logs on one Grok card. Paths to
   the same physical file count once, with an explicit `GROK_HOME` taking
   priority. Keep independent backup copies outside this naming pattern.
 - Each profile's `[model.<alias>].model` in `config.toml` maps picker

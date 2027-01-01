@@ -924,14 +924,15 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
             (Some(i), Some(o), Some(cr)) if i > 0.0 && o > 0.0 && cr >= 0.0 => Some((i, o, cr)),
             _ => None,
         };
+        let grok_beta = matches!(model.as_str(), "grok-5-beta" | "xai/grok-5-beta");
         let grok_256k = match (
-            model.as_str(),
             per_m("input_cost_per_token_above_256k_tokens"),
             per_m("output_cost_per_token_above_256k_tokens"),
             per_m("cache_read_input_token_cost_above_256k_tokens"),
         ) {
-            ("grok-5-beta" | "xai/grok-5-beta", Some(i), Some(o), Some(cr))
-                if i > 0.0 && o > 0.0 && cr >= 0.0 => Some((i, o, cr)),
+            (Some(i), Some(o), Some(cr)) if grok_beta && i > 0.0 && o > 0.0 && cr >= 0.0 => {
+                Some((i, o, cr))
+            }
             _ => None,
         };
         out.insert(
@@ -939,7 +940,8 @@ fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
             Price {
                 input: input * 1e6,
                 output: output * 1e6,
-                cache_read: per_m("cache_read_input_token_cost").unwrap_or(input * 1e6),
+                cache_read: per_m("cache_read_input_token_cost")
+                    .unwrap_or(if grok_beta { 0.10 } else { input * 1e6 }),
                 cache_write: per_m("cache_creation_input_token_cost").unwrap_or(input * 1e6),
                 input_200k: per_m("input_cost_per_token_above_200k_tokens"),
                 output_200k: per_m("output_cost_per_token_above_200k_tokens"),
@@ -2096,8 +2098,20 @@ mod tests {
             "xai/grok-5-beta": row, "other/grok-5-beta": row,
         }));
         let price = super::resolve(&store, "grok-5-beta", 0).unwrap();
+        assert!((request_cost(&price, &short, true) - 0.032997).abs() < 1e-10);
         assert!((request_cost(&price, &edge, true) - 0.112).abs() < 1e-10);
         assert!(store.litellm["other/grok-5-beta"].grok_256k.is_none());
+        assert_eq!(store.litellm["other/grok-5-beta"].cache_read, 3.0);
+        for rate in [0.0, 0.0000003] {
+            let mut explicit = row.clone();
+            explicit["cache_read_input_token_cost"] = serde_json::json!(rate);
+            let prices = super::parse_litellm(&serde_json::json!({
+                "grok-5-beta": explicit, "xai/grok-5-beta": explicit,
+            }));
+            for id in ["grok-5-beta", "xai/grok-5-beta"] {
+                assert_eq!(prices[id].cache_read, rate * 1e6);
+            }
+        }
     }
 
     #[test]

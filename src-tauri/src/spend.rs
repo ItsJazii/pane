@@ -3533,14 +3533,13 @@ fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
     let mut roots: Vec<_> = explicit.into_iter().collect();
     if let Some(home) = home {
         roots.push(home.join(".grok"));
-        // Only direct profile directories, not a recursive home scan.
+        // Resolve the fixed log path through junctions without walking
+        // their contents. Physical file identity below handles aliases.
         let mut extra = Vec::new();
         if let Ok(entries) = fs::read_dir(home) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(".grok-")
-                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                    && fs::symlink_metadata(entry.path().join("logs")).is_ok_and(|m| m.is_dir())
-                    && fs::symlink_metadata(entry.path().join("logs/unified.jsonl")).is_ok_and(|m| m.is_file())
+                    && entry.path().join("logs/unified.jsonl").is_file()
                 {
                     extra.push(entry.path());
                 }
@@ -4640,6 +4639,37 @@ mod tests {
         fs::write(main.join("config.toml"), "bad [").unwrap();
         assert_eq!(scan().days[&(day, "local".into())].1, 256_500.0);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn grok_discovers_profile_and_log_junctions_without_double_counting() {
+        let base = std::env::temp_dir().join(format!("pane-grok-links-{}", std::process::id()));
+        let home = base.join("home");
+        let target = base.join("external");
+        let profile = home.join(".grok-api");
+        let other = home.join(".grok-other");
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(target.join("logs")).unwrap();
+        let usage = json!({
+            "ts": Utc::now().to_rfc3339(), "pid": 1, "msg": "shell.turn.inference_done",
+            "ctx": {"prompt_tokens": 42}
+        });
+        let change = r#"{"pid":1,"msg":"model changed","ctx":{"model":"grok-5-beta"}}"#;
+        fs::write(target.join("logs/unified.jsonl"), format!("{change}\n{usage}\n")).unwrap();
+        let junction = |link: &Path, source: &Path| {
+            assert!(std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link).arg(source).status().unwrap().success());
+        };
+        let tokens = || tokens_sum(&grok_profiles(Some(&home), None));
+        junction(&profile, &target);
+        assert_eq!(tokens(), 42.0);
+        junction(&other.join("logs"), &target.join("logs"));
+        assert_eq!(tokens(), 42.0);
+        fs::remove_dir(profile).unwrap();
+        assert_eq!(tokens(), 42.0);
+        fs::remove_dir_all(base).unwrap();
     }
 
     /// Opt in to a local-only replay, without fetching prices, publishing
