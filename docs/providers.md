@@ -246,7 +246,33 @@ the Grok CLI, or only the desktop app, still gets the card.
   used some of the pool ("Grok Chat 3% · Grok Bot <1%"); pay-as-you-go cap
   badge in dollars (`onDemandCap.val` is cents); **Credits** when
   prepaid credit is left (`prepaidBalance.val`, read as the same cents);
-  remaining reset credits; local spend from `~\.grok\logs\`.
+  remaining reset credits. API activity in a separate CLI profile does
+  not change which account Pane uses for subscription quota.
+
+**Local Grok CLI spend** (including API profiles)
+
+- Pane reads `logs\unified.jsonl` under `GROK_HOME` (if set for Pane),
+  `~\.grok`, and direct `~\.grok-*` profile directories such as
+  `~\.grok-xai-native`, including profiles or log folders relocated
+  through Windows junctions. It combines the logs on one Grok card. Paths to
+  the same physical file count once. An explicit `GROK_HOME` takes
+  priority; otherwise Pane prefers the profile with its own log over a
+  redirected log. Keep independent backup copies outside this naming pattern.
+- Logs larger than 512 MiB are read incrementally across refreshes.
+  Pane saves the byte offset, model state and totals together, so a
+  restart can resume the scan. A first scan or alias change can take
+  several refreshes to show the full history.
+- Each profile's `[model.<alias>].model` in `config.toml` maps picker
+  names to API model IDs. Changing a mapping reprices that log's history
+  using the current mapping. Pane doesn't execute CLI provider commands.
+- [Grok 5 Beta](https://docs.grok.com/developers/models/grok-5-beta)
+  uses per-request pricing. At 256,000 prompt tokens (including cached
+  input), the higher rates apply to the entire request. Beta rates per
+  million fresh input / cached input / output are $1 / $0.10 / $3 below
+  that threshold and $2 / $0.20 / $6 at or above it. The downloaded
+  catalog can update those rates. These are token cost estimates, not
+  an account invoice. Aggregate desktop export rows don't trigger a
+  per-request long-context tier.
 
 **The Grok Build desktop app** (formerly Cursor)
 
