@@ -3583,7 +3583,10 @@ fn grok_aliases(path: &Path) -> GrokAliases {
     // Only [model.<picker id>].model identifies the model sent upstream.
     // Never print config/parse errors or persist credentials or endpoints.
     let mut aliases = GrokAliases::new();
-    let Ok(text) = providers::read_small_text(path, 512 * 1024, "Grok config") else { return aliases };
+    // A managed dotfile can be a symlink. Resolve only the alias config;
+    // the shared reader still rejects non-files and bounds the target.
+    let Ok(target) = fs::canonicalize(path) else { return aliases };
+    let Ok(text) = providers::read_small_text(&target, 512 * 1024, "Grok config") else { return aliases };
     let Ok(doc) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) else { return aliases };
     let Some(models) = doc.get("model").and_then(toml::Value::as_table) else { return aliases };
     for (alias, entry) in models {
@@ -4642,6 +4645,32 @@ mod tests {
         fs::write(main.join("config.toml"), "bad [").unwrap();
         assert_eq!(scan().days[&(day, "local".into())].1, 256_500.0);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn grok_linked_alias_config_respects_the_file_limit() {
+        let dir = std::env::temp_dir().join(format!("pane-grok-config-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("shared.toml");
+        let link = dir.join("config.toml");
+        let mapping = "[model.local]\nmodel = 'grok-5-beta'\n";
+        fs::write(&target, mapping).unwrap();
+        let config = match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                assert!(providers::read_small_text(&link, 512 * 1024, "test").is_err());
+                &link
+            }
+            // Still test the target limits without Developer Mode.
+            Err(err) if err.raw_os_error() == Some(1314) => &target,
+            Err(err) => panic!("symlink creation failed: {err}"),
+        };
+        assert_eq!(grok_aliases(config)["local"], "grok-5-beta");
+        fs::write(&target, format!("{mapping}#{}", "x".repeat(512 * 1024))).unwrap();
+        assert!(grok_aliases(config).is_empty());
+        fs::remove_file(&target).unwrap();
+        assert!(grok_aliases(config).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
