@@ -258,6 +258,10 @@ the Grok CLI, or only the desktop app, still gets the card.
   the same physical file count once. An explicit `GROK_HOME` takes
   priority; otherwise Pane prefers the profile with its own log over a
   redirected log. Keep independent backup copies outside this naming pattern.
+- Logs larger than 512 MiB are read incrementally across refreshes.
+  Pane saves the byte offset, model state and totals together, so a
+  restart can resume the scan. A first scan or alias change can take
+  several refreshes to show the full history.
 - Each profile's `[model.<alias>].model` in `config.toml` maps picker
   names to API model IDs. Changing a mapping reprices that log's history
   using the current mapping. Pane doesn't execute CLI provider commands.

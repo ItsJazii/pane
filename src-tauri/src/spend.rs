@@ -242,9 +242,7 @@ struct FileEntry {
     /// not regress. The tail alone is often a stable JSON suffix.
     prefix_head: Vec<u8>,
     prefix_tail: Vec<u8>,
-    /// Compact Grok pid→model checkpoint, scoped to a log and its aliases.
-    grok_models: HashMap<i64, String>,
-    grok_alias_stamp: Option<u64>,
+    grok: Option<GrokFileState>,
     /// Compact Codex totals/model/gate. Same idea — no 200 MB re-read.
     codex: Option<CodexFileState>,
     /// Claude `{mid}:{rid}` / sidechain checkpoints. A replay older
@@ -420,7 +418,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, FileEntry>> {
 // "Scanning session logs…" every day.
 // ---------------------------------------------------------------------------
 
-const PERSIST_VERSION: u32 = 11; // Grok model aliases are scoped to each log.
+const PERSIST_VERSION: u32 = 12; // Resumable Grok checkpoints include the alias stamp.
 
 /// Set when any file was (re)parsed this run — nothing changed, nothing saved.
 static CACHE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -456,10 +454,8 @@ struct PersistEntry {
     prefix_head: Vec<u8>,
     #[serde(default)]
     prefix_tail: Vec<u8>,
-    #[serde(default)]
-    grok_models: Vec<(i64, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    grok_alias_stamp: Option<u64>,
+    grok: Option<GrokFileState>,
     #[serde(default)]
     codex: Option<CodexFileState>,
     #[serde(default)]
@@ -531,8 +527,7 @@ fn load_persisted_cache() {
                     data,
                     prefix_head: clip_fingerprint(e.prefix_head, PREFIX_HEAD),
                     prefix_tail: clip_fingerprint(e.prefix_tail, PREFIX_TAIL),
-                    grok_models: clip_grok_models(e.grok_models.into_iter().collect()),
-                    grok_alias_stamp: e.grok_alias_stamp,
+                    grok: e.grok.filter(|state| state.models.len() <= MAX_GROK_PIDS),
                     codex: e.codex,
                     claude: clip_claude_ckpt(e.claude),
                     pi_seen: clip_pi_seen(e.pi_seen.into_iter().collect()),
@@ -592,8 +587,7 @@ fn save_persisted_cache() {
                 probes: e.probes.clone(),
                 prefix_head: e.prefix_head.clone(),
                 prefix_tail: e.prefix_tail.clone(),
-                grok_models: e.grok_models.iter().map(|(k, v)| (*k, v.clone())).collect(),
-                grok_alias_stamp: e.grok_alias_stamp,
+                grok: e.grok.clone(),
                 codex: e.codex.clone(),
                 claude: e.claude.clone(),
                 pi_seen: e.pi_seen.iter().cloned().collect(),
@@ -1014,11 +1008,11 @@ const MAX_SCAN_DEPTH: usize = 16;
 /// depth cap — not a transient gap, sealing is allowed.
 const MAX_SCAN_DIRS: usize = 20_000;
 
-/// Most providers skip larger logs. Long-lived Codex rollouts can legitimately
-/// exceed this size: share one bounded backfill budget across those rollouts
-/// per refresh and persist their progress between scans.
+/// Long-lived Codex rollouts and Grok unified logs use separate bounded
+/// backfill budgets per refresh. Other providers skip larger logs.
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const CODEX_BACKFILL_BYTES: u64 = 2 * MAX_LOG_FILE_BYTES;
+const GROK_BACKFILL_BYTES: u64 = 128 * 1024 * 1024;
 
 fn is_codex_rollout(path: &Path) -> bool {
     path.file_name()
@@ -1241,17 +1235,16 @@ fn cached_prefix<'a>(
     Some(entry)
 }
 
-/// Hostile/corrupt persist blobs must not sit in RAM. Oversized marks
-/// are dropped so the next scan still tails (speed) instead of holding
-/// the payload or forcing a full re-read.
-const MAX_GROK_PIDS: usize = 256;
+/// Keep recent processes when a unified log spans thousands of sessions.
+/// Dropping the entire map at the limit would strand a partial backfill.
+const MAX_GROK_PIDS: usize = 4096;
 
-fn clip_grok_models(map: HashMap<i64, String>) -> HashMap<i64, String> {
-    if map.len() <= MAX_GROK_PIDS {
-        map
-    } else {
-        HashMap::new()
-    }
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct GrokFileState {
+    stamp: u64,
+    models: HashMap<i64, (String, u64)>,
+    sequence: u64,
+    discard_to_newline: bool,
 }
 
 /// Hostile/corrupt persist blobs must not sit in RAM. A 20 MB Claude
@@ -1393,16 +1386,13 @@ fn remember_file(
     probes: Vec<PriceProbe>,
     data: FileData,
     codex: Option<CodexFileState>,
-    grok: Option<(u64, HashMap<i64, String>)>,
+    grok: Option<GrokFileState>,
 ) {
     let (prefix_head, prefix_tail) = read_prefix_marks(path, offset);
     if let Ok(mut map) = cache().lock() {
         let (claude, pi_seen) = map
             .get(path)
             .map(|e| (e.claude.clone(), e.pi_seen.clone()))
-            .unwrap_or_default();
-        let (grok_alias_stamp, grok_models) = grok
-            .map(|(stamp, models)| (Some(stamp), clip_grok_models(models)))
             .unwrap_or_default();
         map.insert(
             path.to_path_buf(),
@@ -1415,8 +1405,7 @@ fn remember_file(
                 data,
                 prefix_head,
                 prefix_tail,
-                grok_models,
-                grok_alias_stamp,
+                grok,
                 codex,
                 claude,
                 pi_seen,
@@ -1442,17 +1431,15 @@ fn file_days_stateful(path: &Path, parse: &mut dyn FnMut(&str, &mut FileData)) -
 enum LogParser<'a> {
     Jsonl { parse: &'a mut dyn FnMut(&str, &mut FileData), warm: bool },
     Codex { budget: &'a mut u64 },
-    Grok { aliases: &'a GrokAliases, stamp: u64 },
+    Grok { aliases: &'a GrokAliases, stamp: u64, budget: &'a mut u64 },
 }
 
 fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     let Ok(meta) = fs::metadata(path) else { return FileData::default() };
     let large = meta.len() > MAX_LOG_FILE_BYTES;
     let is_codex = matches!(parser, LogParser::Codex { .. });
-    if large && !(is_codex && is_codex_rollout(path)) {
-        // Also gated in recent_jsonl_files; this catches direct-path
-        // callers (grok's unified.jsonl). Not touched, so a stale cache
-        // entry for it is pruned on the next save.
+    let is_grok = matches!(parser, LogParser::Grok { .. });
+    if large && !(is_grok || (is_codex && is_codex_rollout(path))) {
         oversized_log(path, meta.len());
         return FileData::default();
     }
@@ -1465,7 +1452,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     if let Ok(mut map) = cache().lock() {
         if let LogParser::Grok { stamp, .. } = &parser {
             // The user can change an alias without touching the log.
-            if map.get(path).is_some_and(|e| e.grok_alias_stamp != Some(*stamp)) {
+            if map.get(path).is_some_and(|e| e.grok.as_ref().map(|s| s.stamp) != Some(*stamp)) {
                 map.remove(path);
             }
         }
@@ -1488,21 +1475,16 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
 
     // Restore the checkpoint only for the exact prefix we accepted. A
     // rewrite or a price change must also reset the model and replay gate.
-    let (mut data, start_probes, mut from, mut codex, mut grok_models) = cache()
+    let (mut data, start_probes, mut from, mut codex, mut grok) = cache()
         .lock()
         .ok()
         .and_then(|map| {
             let entry = cached_prefix(&map, path, &meta, gen)?;
             let state = if is_codex { Some(entry.codex.clone()?) } else { None };
-            // If a busy log exceeded the PID checkpoint cap, re-read it
-            // rather than silently dropping long-running processes' turns.
-            if matches!(parser, LogParser::Grok { .. }) && entry.grok_models.is_empty() {
-                return None;
-            }
-            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state, entry.grok_models.clone()))
+            Some((entry.data.clone(), entry.probes.clone(), entry.offset, state, entry.grok.clone()))
         })
         .unwrap_or_default();
-    if large && matches!(&parser, LogParser::Codex { budget } if **budget == 0) {
+    if large && matches!(&parser, LogParser::Codex { budget } | LogParser::Grok { budget, .. } if **budget == 0) {
         note_scan_gap();
         return data;
     }
@@ -1526,7 +1508,7 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
     // half-written line. Back up to the previous newline (64 KB) instead
     // of discarding the whole persist file. Already-aligned offsets
     // cost one byte on this open handle.
-    if from > 0 && !is_codex {
+    if from > 0 && !is_codex && !is_grok {
         from = align_to_line_start(&mut reader, from);
     }
     let warmup = match &mut parser {
@@ -1573,18 +1555,19 @@ fn file_days_inner(path: &Path, mut parser: LogParser<'_>) -> FileData {
         note_scan_gap();
         return data;
     }
-    let mut grok = None;
     let (read_ok, last_complete) = match parser {
         LogParser::Jsonl { parse, .. } => parse_jsonl_reader(&mut reader, parse, &mut data, from, None),
-        LogParser::Grok { aliases, stamp } => {
-            let result = parse_jsonl_reader(
+        LogParser::Grok { aliases, stamp, budget } => {
+            let state = grok.get_or_insert_with(|| GrokFileState { stamp, ..Default::default() });
+            let mut ordinary = size;
+            let bytes = if large { budget } else { &mut ordinary };
+            let mut discard = state.discard_to_newline;
+            let result = parse_log_chunk(
                 &mut reader,
-                &mut |line, data| grok_line(&mut grok_models, aliases, line, data),
-                &mut data,
-                from,
-                None,
+                &mut |line, data| grok_line(state, aliases, line, data),
+                &mut discard, &mut data, from, size, bytes,
             );
-            grok = Some((stamp, grok_models));
+            state.discard_to_newline = discard;
             result
         }
         LogParser::Codex { budget } => {
@@ -2826,9 +2809,6 @@ fn codex_session_files(home: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// A short split record is retried from its start. For an overlong record
-/// we must make forward progress even when it spans several budgets, and
-/// never interpret its suffix (even valid JSON) as a new record.
 fn parse_codex_chunk(
     reader: &mut impl BufRead,
     state: &mut CodexFileState,
@@ -2837,20 +2817,40 @@ fn parse_codex_chunk(
     size: u64,
     budget: &mut u64,
 ) -> (bool, u64) {
+    let mut discard = state.discard_to_newline;
+    let result = parse_log_chunk(
+        reader, &mut |line, data| codex_line(state, line, data),
+        &mut discard, data, from, size, budget,
+    );
+    state.discard_to_newline = discard;
+    result
+}
+
+/// Retry a split record from its start. For an overlong record make
+/// progress across budgets without interpreting the suffix as a new row.
+fn parse_log_chunk(
+    reader: &mut impl BufRead,
+    parse: &mut dyn FnMut(&str, &mut FileData),
+    discard_to_newline: &mut bool,
+    data: &mut FileData,
+    from: u64,
+    size: u64,
+    budget: &mut u64,
+) -> (bool, u64) {
     let end = from + (*budget).min(size - from);
     let mut limited = reader.take(end - from);
     let mut pos = from;
-    if state.discard_to_newline {
+    if *discard_to_newline {
         let Ok((n, found)) = skip_line_rest(&mut limited) else {
             *budget -= end - limited.limit() - from;
             return (false, from);
         };
         pos += n;
-        state.discard_to_newline = !found;
+        *discard_to_newline = !found;
     }
     let (ok, complete) = parse_jsonl_reader(
         &mut limited,
-        &mut |line, data| codex_line(state, line, data),
+        parse,
         data,
         pos,
         (end < size).then_some(end),
@@ -2866,7 +2866,7 @@ fn parse_codex_chunk(
         note_scan_gap();
     }
     if consumed - complete > MAX_LINE_BYTES as u64 {
-        state.discard_to_newline = true;
+        *discard_to_newline = true;
         return (ok, consumed);
     }
     (ok, complete)
@@ -3532,7 +3532,8 @@ fn grok() -> ProviderSpend {
 fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
     let mut discovered = Vec::new();
     if let Some(home) = home {
-        discovered.push(home.join(".grok"));
+        let default = home.join(".grok");
+        discovered.push(default.clone());
         // Resolve the fixed log path through junctions without walking
         // their contents. Physical file identity below handles aliases.
         if let Ok(entries) = fs::read_dir(home) {
@@ -3546,14 +3547,16 @@ fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
         }
         // Prefer the owning config over an earlier-sorting profile that
         // redirects just its logs. A whole-profile junction keeps its config.
-        discovered[1..].sort();
         discovered.sort_by_cached_key(|root| {
-            root.join("logs").is_symlink() || root.join("logs/unified.jsonl").is_symlink()
+            let redirected = root.join("logs").is_symlink()
+                || root.join("logs/unified.jsonl").is_symlink();
+            (redirected, root != &default, root.clone())
         });
     }
 
     let mut seen = HashSet::new();
     let mut all = FileData::default();
+    let mut budget = GROK_BACKFILL_BYTES;
     for root in explicit.into_iter().chain(discovered) {
         let path = root.join("logs").join("unified.jsonl");
         // Keep the handles until the scan finishes. Explicit roots take
@@ -3570,7 +3573,7 @@ fn grok_profiles(home: Option<&Path>, explicit: Option<PathBuf>) -> FileData {
             // Fingerprint just the sorted alias pairs, not the config.
             let mut hash = DefaultHasher::new();
             aliases.hash(&mut hash);
-            let parser = LogParser::Grok { aliases: &aliases, stamp: hash.finish() };
+            let parser = LogParser::Grok { aliases: &aliases, stamp: hash.finish(), budget: &mut budget };
             merge_data(&mut all, file_days_inner(&path, parser));
         }
     }
@@ -3600,7 +3603,7 @@ fn grok_aliases(path: &Path) -> GrokAliases {
 }
 
 /// Token rows carry no model ID; the CLI reports model changes per PID.
-fn grok_line(model_by_pid: &mut HashMap<i64, String>, aliases: &GrokAliases, line: &str, data: &mut FileData) {
+fn grok_line(state: &mut GrokFileState, aliases: &GrokAliases, line: &str, data: &mut FileData) {
             if !line.contains("inference_done") && !line.contains("model") {
                 return;
             }
@@ -3623,7 +3626,14 @@ fn grok_line(model_by_pid: &mut HashMap<i64, String>, aliases: &GrokAliases, lin
                 if !m.is_empty() {
                     if let Some(pid) = pid {
                         let model = aliases.get(m).map(String::as_str).unwrap_or(m);
-                        model_by_pid.insert(pid, model.to_string());
+                        let model = if model.len() <= MAX_MODEL_KEY { model } else { OVERFLOW_MODEL_KEY };
+                        state.sequence = state.sequence.saturating_add(1);
+                        state.models.insert(pid, (model.to_string(), state.sequence));
+                        if state.models.len() > MAX_GROK_PIDS {
+                            let mut used: Vec<_> = state.models.values().map(|(_, seq)| *seq).collect();
+                            let cutoff = *used.select_nth_unstable(MAX_GROK_PIDS / 4).1;
+                            state.models.retain(|_, (_, seq)| *seq > cutoff);
+                        }
                     }
                 }
                 return;
@@ -3644,7 +3654,10 @@ fn grok_line(model_by_pid: &mut HashMap<i64, String>, aliases: &GrokAliases, lin
             }
             // Token rows carry no model id — attribute via the row's process;
             // rows with no attributable model are excluded, like the Mac.
-            let Some(model) = pid.and_then(|p| model_by_pid.get(&p)).cloned() else { return };
+            let Some((model, last_used)) = pid.and_then(|p| state.models.get_mut(&p)) else { return };
+            state.sequence = state.sequence.saturating_add(1);
+            *last_used = state.sequence;
+            let model = model.clone();
             // Static backstop only for recognizably Grok-family models
             // (catalog down); it has no cache rate, so cached tokens are
             // conservatively priced as fresh input there.
@@ -4648,6 +4661,48 @@ mod tests {
     }
 
     #[test]
+    fn grok_large_log_resumes_on_growth_first_discovery_and_alias_edits() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("pane-grok-large-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("unified.jsonl");
+        let change = r#"{"pid":3,"msg":"model changed","ctx":{"model":"local"}}"#;
+        let usage = json!({
+            "ts": Utc::now().to_rfc3339(), "pid": 3, "msg": "shell.turn.inference_done",
+            "ctx": {"prompt_tokens": 100}
+        });
+        let row = format!("{usage}\n");
+        let prefix = format!("{change}\n{row}");
+        let scan = |stamp, id: &str, mut budget| {
+            let aliases = [("local".to_owned(), id.to_owned())].into();
+            file_days_inner(&path, LogParser::Grok { aliases: &aliases, stamp, budget: &mut budget })
+        };
+        fs::write(&path, &prefix).unwrap();
+        let id = "pane-large-profile";
+        assert_eq!(tokens_sum(&scan(1, id, 0)), 100.0);
+        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(row.as_bytes()).unwrap();
+        f.set_len(MAX_LOG_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let bytes = row.len() as u64;
+        assert_eq!(tokens_sum(&scan(1, id, bytes)), 200.0);
+        assert_eq!(tokens_sum(&scan(1, id, 0)), 200.0);
+
+        cache().lock().unwrap().remove(&path);
+        let first = prefix.len() as u64;
+        assert_eq!(tokens_sum(&scan(1, id, first + bytes / 2)), 100.0);
+        assert_eq!(cache().lock().unwrap()[&path].offset, first);
+        assert_eq!(tokens_sum(&scan(1, id, bytes)), 200.0);
+        let revalued = scan(2, "pane-new-alias", first);
+        assert_eq!(tokens_sum(&revalued), 100.0);
+        assert_eq!(revalued.unpriced["pane-new-alias"], 1);
+        assert_eq!(tokens_sum(&scan(2, "pane-new-alias", bytes)), 200.0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg(windows)]
     fn grok_linked_alias_config_respects_the_file_limit() {
         let dir = std::env::temp_dir().join(format!("pane-grok-config-{}", std::process::id()));
@@ -4837,8 +4892,10 @@ mod tests {
                 ],
                 prefix_head: b"head".to_vec(),
                 prefix_tail: b"abcd".to_vec(),
-                grok_models: vec![(42, "grok-4".into())],
-                grok_alias_stamp: Some(1234),
+                grok: Some(GrokFileState {
+                    stamp: 1234, models: [(42, ("grok-4".into(), 1))].into(),
+                    sequence: 1, discard_to_newline: true,
+                }),
                 codex: None,
                 claude: Some(ClaudeFileState {
                     seen: ["msg_1:req_1".into()].into_iter().collect(),
@@ -4862,8 +4919,7 @@ mod tests {
         assert_eq!(a.probes, b.probes);
         assert_eq!(a.prefix_head, b.prefix_head);
         assert_eq!(a.prefix_tail, b.prefix_tail);
-        assert_eq!(a.grok_models, b.grok_models);
-        assert_eq!(a.grok_alias_stamp, b.grok_alias_stamp);
+        assert_eq!(a.grok, b.grok);
         assert_eq!(a.codex.is_none(), b.codex.is_none());
         assert_eq!(
             a.claude.as_ref().map(|s| s.seen.len()),
